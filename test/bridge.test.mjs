@@ -372,7 +372,7 @@ test("/migrate gives migration guide text; /help mentions two-stage", async () =
   const rows = env._db.prepare("SELECT text FROM outbound WHERE chat_id=777").all();
   assert.ok(rows.some((r) => r.text.includes("MIGRATE.md")), "migration guide link sent");
   assert.ok(rows.some((r) => r.text.includes("تا وقتی نسخه شخصی تست نشده قطع نکن")), "keep old connection until tested");
-  assert.ok(rows.some((r) => r.text.includes("/migrate")), "help lists /migrate");
+  assert.ok(rows.some((r) => r.text.includes("نسخه شخصی")), "help mentions personal version, no slash");
 });
 
 test("managed bot: /mybot link, creation pending, ack, child webhook owner-only", async () => {
@@ -426,6 +426,14 @@ test("panel UX: menu callback, photo attachment, thinking edit, reply-photo", as
   await call(env, "POST", "/tg/webhook", { body: upd(1, { text: "/start" }), headers: wh });
   let rows = env._db.prepare("SELECT markup_json FROM outbound WHERE chat_id=111").all();
   assert.ok(rows.some((r) => (r.markup_json || "").includes("menu:mybot")), "inline menu sent");
+  assert.ok(rows.some((r) => (r.markup_json || "").includes("is_persistent")), "reply menu sent");
+  assert.ok(rows.some((r) => (r.markup_json || "").includes('"style":"primary"')), "colored buttons");
+  rows = env._db.prepare("SELECT text FROM outbound WHERE chat_id=111").all();
+  assert.ok(!rows.some((r) => /\/(connect|mybot|status|migrate|disconnect)/.test(r.text)), "no slash commands in texts");
+  // reply-keyboard button text works like the command
+  await call(env, "POST", "/tg/webhook", { body: upd(9, { text: "📊 وضعیت" }), headers: wh });
+  rows = env._db.prepare("SELECT text FROM outbound WHERE chat_id=111").all();
+  assert.ok(rows.filter((r) => r.text.includes("وصلی")).length >= 1, "reply button status");
   await call(env, "POST", "/tg/webhook", { headers: wh, body: { update_id: 2,
     callback_query: { id: "cb1", from: { id: 111, username: "panel" },
       message: { message_id: 1, chat: { id: 111, type: "private" } }, data: "menu:status" } } });

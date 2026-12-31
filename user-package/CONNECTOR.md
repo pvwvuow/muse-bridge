@@ -33,6 +33,12 @@
   server never sees list, code per message, forgery prevented.
   `bridge.py refill` new batch; 5 wrong codes lock 10 minutes.
 
+## Security mirror
+Every Telegram exchange is mirrored into the owner's main Muse chat
+(one message: «📨 تلگرام ساعت HH:MM — شما: … / پاسخ: …», using poll's
+`sent_time_local`). Mirror stays only in that main chat, never sent
+elsewhere; rejected messages log time+reason without text.
+
 ## API (base https://muse-bridge.stagmusic4.workers.dev)
 - `POST /api/pair {code}` → `{api_key, peek_key, telegram_id, username, confirmation_required}` (once)
 - `POST /api/confirm` (Bearer) → activates after owner identity confirmation

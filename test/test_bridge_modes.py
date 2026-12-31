@@ -17,4 +17,11 @@ r=b.verify_message_ex(codes[0]+" replay");check("strict replay rejected",not r["
 r=b.verify_message_ex("plain after code");check("strict no session",not r["ok"])
 b.cmd_strict("off")
 r=b.verify_message_ex("plain again");check("strict off plain ok",r["ok"])
+# security-mirror timestamp fields
+os.environ["TZ"]="Asia/Tehran"
+import time as _t; _t.tzset()
+f=b.sent_fields(1767200000)
+check("sent_time_local HH:MM", f["sent_time_local"]=="20:23" and f["sent_at"]==1767200000)
+check("sent timezone", f["timezone"]=="Asia/Tehran")
+check("sent None safe", b.sent_fields(None)["sent_time_local"] is None)
 print(f"\n{len(fails)} failures" if fails else "\nall mode tests passed");sys.exit(1 if fails else 0)

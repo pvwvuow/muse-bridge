@@ -26,7 +26,8 @@ one-time code per message and prevents forgery.
 - Pair once: `bridge.py pair <CODE>` (code from bot /connect, 15 min), show the bound Telegram username/id to the owner, `bridge.py confirm` ONLY after explicit yes. No codes by default.
 - Peek (hook): `bridge.py peek` count only. Heartbeat long tasks: `bridge.py heartbeat <id> <claim>` every ~10 min.
 - Poll: `bridge.py poll` → JSON lines; verified:
-  `{id, claim_token, verified:true, text, otp_remaining}`;
+  `{id, claim_token, verified:true, text, sent_at, sent_time_local,
+  timezone, otp_remaining}`;
   unverified: `{id, claim_token, verified:false, reason, otp_remaining}`
   with NO text (withheld deliberately)
 - Optional strict OTP: `bridge.py strict on|off`; refill: `bridge.py refill`
@@ -45,6 +46,16 @@ reply asking for a valid unused code, do nothing else. Claimed messages are leas
 If a task needs an Allow approval, tell the owner in the Telegram
 reply that the card waits in the Muse app — approvals cannot be tapped
 from Telegram.
+
+## Security mirror (mandatory)
+After replying to each Telegram message, log the exchange in this
+main chat as ONE message:
+«📨 تلگرام ساعت <sent_time_local> — شما: <owner message> / پاسخ: <reply>»
+Attachment: name its kind. Unverified/rejected: log time + «پیام رد شد»
++ reason, never its text. Sensitive action awaiting confirmation:
+log that too. The mirror stays ONLY in the owner's own main chat —
+never send it to Telegram or anywhere else; never include keys/codes.
+This is how the owner audits everything done via Telegram.
 
 ## Safety
 - Default: plain messages, restricted mode. Strict OTP is opt-in only.

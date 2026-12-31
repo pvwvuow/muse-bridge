@@ -48,7 +48,10 @@ Bot Management Mode با `scripts/enable_managed_bots.py` فعال شد
 
 ## UX پنل: منو، فکرکردن، عکس و فایل 🎛️
 
-- منوی دکمه‌ای در /start و /menu: اتصال، ربات شخصی، وضعیت، نسخه
+- منوی دکمه‌ای رنگی (primary/success/danger) داخل پیام + منوی ثابت
+  پایین صفحه (reply keyboard)؛ کاربر هیچ دستور اسلشی تایپ نمی‌کند و
+  متن‌ها کوتاه‌اند. دستورها پنهان کار می‌کنند ولی جایی نوشته نمی‌شوند.
+- دکمه‌ها: اتصال، ربات شخصی، وضعیت، نسخه
   شخصی، راهنما، قطع اتصال (callback_query).
 - نشان «🤔 دارم فکر می‌کنم…» هنگام صف‌شدن پیام؛ جواب Muse همان
   پیام را ویرایش می‌کند (نه پیام اضافه) + chat action تایپینگ.
@@ -56,12 +59,16 @@ Bot Management Mode با `scripts/enable_managed_bots.py` فعال شد
   ذخیره chunked دیتابیس می‌گذارد، Muse کاربر با
   `bridge.py file <id> <out>` می‌گیردش؛ بعد از جواب پاک می‌شود.
 - جواب عکسی: `bridge.py reply-photo <id> <claim> <path> [caption]`.
+- **آینه امنیتی:** هر تبادل تلگرام در چت اصلی Muse صاحب اکانت ثبت
+  می‌شود (یک پیام: «📨 تلگرام ساعت HH:MM — شما: … / پاسخ: …») تا همه
+  کارهای انجام‌شده از تلگرام قابل مشاهده و ممیزی باشد؛ این ثبت فقط
+  در چت اصلی خودش می‌ماند.
 - جواب متنی می‌تواند دکمه لینکی و قالب HTML داشته باشد.
 
 ## وضعیت زنده
 - Worker: https://muse-bridge.stagmusic4.workers.dev (اکانت Cloudflare
   stagmusic4، جدا از kiara-vocab-bot؛ هیچ سرویس زنده‌ای دست نخورده)
-- D1: `muse-bridge` 
+- D1: `muse-bridge` (6b212cf8-42d1-4302-ad37-0b1e0a2ec73d)
 - `GET /health` → ok، `bot_configured:true`، `outbound_mode:"relay"`
 - سکرت ست‌شده: `ADMIN_SECRET` (مقدارش فقط در `.admin-secret` محلی،
   mode 600، در گیت نیست)
@@ -104,7 +111,7 @@ AI bot رو میگم… همه چیز رو روی این راه انداز»). �
   دوباره نصب و سرویس رو روشن می‌کنه و تک‌نمونه بودنش رو چک می‌کنه؛
   یعنی بازیابی بعد از replacement حداکثر ~۳۰ دقیقه طول می‌کشه،
   نه فوری. لاگ: `journalctl -u muse-bridge-sender.service`.
-- تست زنده: پیام /start معلق محمد  از webhook رسید،
+- تست زنده: پیام /start معلق محمد (chat 897738216) از webhook رسید،
   جواب HELP در صف رفت و sender فرستاد (outbound status=sent).
   تست چت نامعتبر هم claim/ack-failure/requeue رو ثابت کرد و پاک شد.
 - پست کانال @AImuse_ir دست نخورده: webhook فقط آپدیت چت خصوصی می‌گیره،

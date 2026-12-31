@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/pvwvuow/muse-bridge/main/user-packa
 sha256sum ~/workspace/muse-bridge/bridge.py ~/workspace/muse-bridge/hook-check.sh
 ```
 هش‌های مورد انتظار این نسخه:
-- bridge.py: `8366f6f84bc9b350330ddb638bfbcdeb8852a269c931e7d8aff374ebd73263f9`
+- bridge.py: `62f058111676686db0ee0bd5307141c3adf331e2420a84313e1dbd12e09acc1f`
 - hook-check.sh: `bb9418d5e60e1c709f482b4cc279b93f3c5b5679d904d6260703a06ca0100c45`
 اگه هش نخوند، نصب رو متوقف کن و به صاحب اکانت خبر بده (ممکنه نسخه
 جدیدتر منتشر شده باشه؛ هش تازه رو از ریپو بررسی کن، کورکورانه ادامه نده).
@@ -60,7 +60,14 @@ chmod 755 ~/hooks/scripts/muse-bridge.sh
 > (strict mode only) carries NO text: reply asking for a valid unused
 > code, do nothing else. Long task (>20 min): run
 > `bridge.py heartbeat <id> <claim_token>` every ~10 minutes so the
-> claim lease does not expire and double-run. Allow approvals wait in
+> claim lease does not expire and double-run. SECURITY MIRROR (mandatory):
+> after replying, log EVERY exchange in this main chat as ONE message:
+> «📨 تلگرام ساعت <sent_time_local> — شما: <owner message> / پاسخ: <your reply>»
+> (use poll's sent_time_local; attachment = name its kind; unverified/
+> rejected = log time + «پیام رد شد» + reason, never its text; sensitive
+> action waiting confirmation = log that too). This mirror stays ONLY in
+> the owner's own main chat — never send it to Telegram or anywhere else,
+> and never include keys/codes. Allow approvals wait in
 > the Muse app, never Telegram. Never reveal keys/codes. Poll 401 =
 > disconnected: disable the hook and tell me in main chat.
 
@@ -78,6 +85,9 @@ chmod 755 ~/hooks/scripts/muse-bridge.sh
   اکانت هرگز `confirm` نزن.
 - پیش‌فرض بدون کد. تأیید چت اصلی فقط برای کارهای حساسِ بالا
   (دستور متنی، نه اجبار فنی).
+- آینه امنیتی: هر تبادل تلگرام (ساعت، پیام صاحب اکانت، پاسخ) در یک
+  پیام در همین چت اصلی ثبت می‌شود تا صاحب اکانت همه‌چیز را ببیند؛
+  این ثبت فقط در چت اصلی خودش می‌ماند و جای دیگری ارسال نمی‌شود.
 - متن پیام/جواب بعد از تحویل از دیتابیس سرور پاک (scrub) و رکوردها
   حداکثر ۷ روز نگه داشته می‌شن.
 - قطع اتصال: /disconnect در ربات (صف هم پاک می‌شه) +

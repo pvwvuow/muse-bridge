@@ -215,22 +215,27 @@ async function queueMessage(env, telegramId, chatId, tgMessageId, text, botId = 
   return { ok: true, id };
 }
 
+// Mixed buttons like the panel bot: colored inline buttons in the
+// message + a persistent reply-keyboard menu at the bottom.
 const MENU_MARKUP = { inline_keyboard: [
-  [{ text: "🔗 اتصال Muse", callback_data: "menu:connect" },
-   { text: "🤖 ربات شخصی من", callback_data: "menu:mybot" }],
-  [{ text: "📊 وضعیت", callback_data: "menu:status" },
-   { text: "🏠 نسخه شخصی", callback_data: "menu:migrate" }],
-  [{ text: "❓ راهنما", callback_data: "menu:help" },
-   { text: "✂️ قطع اتصال", callback_data: "menu:disconnect" }],
+  [{ text: "🔗 اتصال Muse", callback_data: "menu:connect", style: "primary" }],
+  [{ text: "🤖 ربات شخصی من", callback_data: "menu:mybot", style: "success" },
+   { text: "📊 وضعیت", callback_data: "menu:status" }],
+  [{ text: "🏠 نسخه شخصی", callback_data: "menu:migrate" },
+   { text: "❓ راهنما", callback_data: "menu:help" }],
 ]};
-
+const REPLY_MENU = { keyboard: [
+  [{ text: "🔗 اتصال", style: "primary" }, { text: "🤖 ربات من", style: "success" }],
+  [{ text: "📊 وضعیت" }, { text: "🏠 نسخه شخصی" }, { text: "❓ راهنما" }],
+], resize_keyboard: true, is_persistent: true };
+const BUTTON_CMDS = { "🔗 اتصال": "/connect", "🤖 ربات من": "/mybot",
+  "📊 وضعیت": "/status", "🏠 نسخه شخصی": "/migrate", "❓ راهنما": "/help" };
+const WELCOME_FA = "سلام! 👋\nاینجا از تلگرام با Muse خودت حرف می‌زنی.\nیه دکمه رو بزن 👇";
 const HELP_FA =
-  "سلام! 👋 با این ربات از تلگرام با Muse خودت حرف می‌زنی.\n\n" +
-  "اتصال سه قدمه:\n۱. /connect رو بزن\n۲. پیامی که می‌گیری رو برای Muse خودت بفرست\n۳. وقتی Muse پرسید این اکانت تلگرام توئه، بگو «آره»\n\n" +
-  "🔒 رمز Muse تو رو نمی‌گیریم. متن پیام‌ها از سرور ما رد می‌شه و صاحب سرور از نظر فنی می‌تونه ببینه یا تغییرش بده؛ پس رمز و اطلاعات حساس نفرست.\n" +
-  "🤖 ربات شخصی خودت رو با یک تپ بساز: /mybot — بعدش با ربات خودت حرف می‌زنی.\n" +
-  "🏠 هر وقت خواستی می‌تونی بری روی سرور خودت تا پیام‌ها از سرور ما رد نشن: /migrate رو بزن، Muse خودت مهاجرت رو انجام می‌ده.\n" +
-  "دستورها: /connect اتصال • /mybot ربات شخصی • /status وضعیت • /migrate نسخه شخصی • /disconnect قطع اتصال";
+  "🔗 اتصال: Muse‌ت رو وصل کن\n" +
+  "🤖 ربات من: ربات شخصی خودت\n" +
+  "🏠 نسخه شخصی: سرور خودت\n\n" +
+  "🔒 رمزت رو نمی‌گیریم. پیام‌ها از سرور ما رد می‌شن؛ رمز و اطلاعات حساس نفرست.";
 
 async function registerManagedPending(env, creator, botUser) {
   const ownerId = Number(creator?.id), botId = Number(botUser?.id);
@@ -243,7 +248,7 @@ async function registerManagedPending(env, creator, botUser) {
      ON CONFLICT(bot_id) DO UPDATE SET owner_id=excluded.owner_id, username=excluded.username, status='pending'`
   ).bind(botId, ownerId, botUser.username || null, now()).run();
   await tgSend(env, ownerId,
-    `🤖 رباتت ساخته شد: @${botUser.username || ""}\nدارم وصلش می‌کنم؛ چند لحظه دیگه همین‌جا خبرت می‌کنم.`);
+    `🤖 رباتت ساخته شد: @${botUser.username || ""}\nدارم وصلش می‌کنم…`);
 }
 
 function extractAttachment(msg) {
@@ -296,17 +301,25 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
     return;
   }
   if (botCtx && msg.from.id !== botCtx.owner_id) {
-    await tgSend(env, msg.chat.id, "این ربات شخصیه و فقط صاحبش می‌تونه باهاش حرف بزنه. 🤖", { botId: botCtx.bot_id });
+    await tgSend(env, msg.chat.id, "🤖 این ربات شخصیه.", { botId: botCtx.bot_id });
     return;
   }
   const sendOpts = botCtx ? { botId: botCtx.bot_id } : {};
   const send = (text, extra = {}) => tgSend(env, chatId, text, { ...sendOpts, ...extra });
   const telegramId = msg.from.id;
   const chatId = msg.chat.id;
-  const text = (msg.text || "").trim();
+  const text = BUTTON_CMDS[(msg.text || "").trim()] || (msg.text || "").trim();
 
-  if (text === "/start" || text === "/help" || text === "/menu") {
-    await send(HELP_FA, { markup: MENU_MARKUP });
+  if (text === "/start" || text === "/menu") {
+    await send(WELCOME_FA, { markup: MENU_MARKUP });
+    await send("منوی پایین هم همیشه دم دستته 👇", { markup: REPLY_MENU });
+    return;
+  }
+  if (text === "/help") {
+    await send(HELP_FA, { markup: { inline_keyboard: [
+      ...MENU_MARKUP.inline_keyboard,
+      [{ text: "✂️ قطع اتصال", callback_data: "menu:disconnect", style: "danger" }],
+    ] } });
     return;
   }
   if (text === "/connect") {
@@ -314,27 +327,26 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
       .bind(telegramId).first();
     const code = await issuePairingCode(env, telegramId, chatId, msg.from.username);
     const again = user && user.status === "connected"
-      ? "\n\n⚠️ قبلاً وصل بودی؛ با این کد جدید، اتصال قبلی جایگزین می‌شه."
+      ? "\n⚠️ اتصال قبلی جایگزین می‌شه."
       : "";
     const me = (msg.from.username ? `@${msg.from.username} ` : "") + `(آیدی ${telegramId})`;
     await send(
-      "پیام بعدی رو کامل کپی کن و برای Muse خودت بفرست (تا ۱۵ دقیقه معتبره).\n\n" +
-      `وقتی Muse ازت تأیید خواست، اکانت باید این باشه: ${me}\n` +
-      "این پیام رو برای کس دیگه‌ای نفرست." + again);
+      "پیام بعدی رو کپی کن برای Muse خودت بفرست 👇\n" +
+      `اکانتی که تأیید می‌کنی باید این باشه: ${me}` + again);
     await send(
       `می‌خوام Muse‌م رو به ربات تلگرام خودم وصل کنم. این راهنما رو بخون و اجرا کن: ${env.PUBLIC_BASE_URL || origin || ""}/install کد اتصالم: ${code}`);
     return;
   }
   if (text === "/mybot") {
     if (botCtx) {
-      await send(`🤖 این ربات شخصی خودته: @${botCtx.username || ""}\nهمین‌جا پیام بده، Muse‌ت جواب می‌ده.`);
+      await send(`🤖 این ربات شخصی خودته: @${botCtx.username || ""}\nهمین‌جا پیام بده 👇`);
       return;
     }
     const existing = await env.DB.prepare(
       "SELECT bot_id, username FROM managed_bots WHERE owner_id = ? AND status = 'active'").bind(telegramId).first();
     if (existing) {
-      await send(`🤖 ربات شخصی تو ساخته شده: @${existing.username}\nروش بزن و اونجا پیام بده؛ Muse‌ت همون‌جا جواب می‌ده.`,
-        { markup: { inline_keyboard: [[{ text: "🤖 رفتن به ربات من", url: `https://t.me/${existing.username}` }]] } });
+      await send(`🤖 رباتت آماده‌ست: @${existing.username}`,
+        { markup: { inline_keyboard: [[{ text: "🤖 رفتن به ربات من", url: `https://t.me/${existing.username}`, style: "success" }]] } });
       return;
     }
     const manager = env.MANAGER_BOT_USERNAME || "Aimuse_Aibot";
@@ -342,14 +354,12 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
     const suggested = base.length >= 3 && `${base}_muse_bot`.length <= 32
       ? `${base}_muse_bot` : `muse_${randomToken("").replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toLowerCase()}_bot`;
     const link = `https://t.me/newbot/${manager}/${suggested}?name=${encodeURIComponent("Muse من")}`;
-    await send("🤖 ربات شخصی خودت رو با یک تپ بساز؛ اسمش رو تلگرام خودش پیشنهاد می‌ده و می‌تونی عوضش کنی. بعد از ساخت، خودکار وصلش می‌کنم و از اون به بعد با ربات خودت حرف می‌زنی.",
-      { markup: { inline_keyboard: [[{ text: "⚡ ساخت ربات من", url: link }]] } });
+    await send("🤖 با یک تپ ربات شخصی خودت رو بساز 👇",
+      { markup: { inline_keyboard: [[{ text: "⚡ ساخت ربات من", url: link, style: "success" }]] } });
     return;
   }
   if (text === "/migrate") {
-    await send(
-      "🏠 مهاجرت به نسخه شخصی یعنی ربات و سرور خودت؛ پیام‌ها دیگه از سرور ما رد نمی‌شن.\n\n" +
-      "الان لازم نیست چیزی رو قطع کنی. متن بعدی رو کامل کپی کن و برای Muse خودت بفرست؛ خودش نسخه شخصی رو نصب و تست می‌کنه و فقط بعد از تست موفق از این ربات جدا می‌شی.");
+    await send("🏠 پیام بعدی رو کپی کن برای Muse خودت بفرست؛ خودش همه‌چیز رو منتقل می‌کنه 👇");
     await send(
       "می‌خوام Muse Bridge رو از سرور عمومی به Cloudflare و ربات شخصی خودم مهاجرت بدم. این راهنما رو بخون و همه مراحلش رو خودت انجام بده؛ اتصال فعلیم رو تا وقتی نسخه شخصی تست نشده قطع نکن: https://raw.githubusercontent.com/pvwvuow/muse-bridge/main/MIGRATE.md");
     return;
@@ -358,9 +368,9 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
     const user = await env.DB.prepare("SELECT * FROM users WHERE telegram_id = ?")
       .bind(telegramId).first();
     if (user && user.status === "paired_unconfirmed") {
-      await send("⏳ جفت‌سازی انجام شده ولی هنوز در چت اصلی Muse خودت تأییدش نکردی؛ تا تأیید نکنی هیچ پیامی پردازش نمی‌شه.");
+      await send("⏳ فقط تأیید در چت اصلی Muse مونده.", { markup: MENU_MARKUP });
     } else if (!user || user.status !== "connected") {
-      await send("هنوز وصل نیستی. با /connect شروع کن.");
+      await send("هنوز وصل نیستی 👇", { markup: MENU_MARKUP });
     } else {
       const pending = await env.DB.prepare(
         "SELECT COUNT(*) AS c FROM messages WHERE telegram_id = ? AND status IN ('queued','claimed')"
@@ -368,8 +378,7 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
       const last = user.last_poll_at
         ? new Date(user.last_poll_at * 1000).toISOString().replace("T", " ").slice(0, 16) + " UTC"
         : "هنوز نه";
-      await send(
-        `✅ وصلی.\nپیام در صف: ${pending.c}\nآخرین بررسی Muse تو: ${last}`);
+      await send(`✅ وصلی · صف: ${pending.c} · آخرین بررسی: ${last}`);
     }
     return;
   }
@@ -378,16 +387,16 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
     await env.DB.prepare(
       "UPDATE users SET status = 'revoked', api_key_hash = NULL, peek_key_hash = NULL, pairing_hash = NULL WHERE telegram_id = ?"
     ).bind(telegramId).run();
-    await send("اتصال قطع شد. هر وقت خواستی با /connect دوباره وصل شو.");
+    await send("✂️ قطع شد.", { markup: MENU_MARKUP });
     return;
   }
   const attachment = extractAttachment(msg);
   if (!text && !attachment) {
-    await send("این نوع پیام رو فعلاً نمی‌تونم برسونم؛ متن، عکس، فایل یا صدا بفرست.");
+    await send("متن، عکس، فایل یا صدا بفرست 🙏");
     return;
   }
   if (attachment && attachment.file_size > 10 * 1024 * 1024) {
-    await send("⚠️ فایل بزرگ‌تر از ۱۰ مگابایته و نمی‌تونم برسونمش.");
+    await send("⚠️ فایل بالای ۱۰ مگابایته.");
     return;
   }
   const res = await queueMessage(env, telegramId, chatId, msg.message_id,
@@ -401,15 +410,15 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
     await queueOutbound(env, chatId, "", { ...sendOpts, kind: "chat_action",
       payload: { action: attachment?.kind === "photo" ? "upload_photo" : "typing" } });
   } else if (res.ok) {
-    await send("📩 رسید به Muse‌ت؛ جوابش همین‌جا میاد.");
+    await send("📩 رسید.");
   } else if (res.reason === "unconfirmed") {
-    await send("⏳ هنوز اتصال رو در چت اصلی Muse خودت تأیید نکردی؛ پیامت صف نشد. اول اونجا تأیید کن، بعد دوباره بفرست.");
+    await send("⏳ اول در چت اصلی Muse تأیید کن، بعد دوباره بفرست.");
   } else if (res.reason === "not_connected") {
-    await send("هنوز به Muse خودت وصل نیستی.\n\n" + HELP_FA);
+    await send("هنوز وصل نیستی 👇", { markup: MENU_MARKUP });
   } else if (res.reason === "queue_full") {
-    await send("صف پیام‌هات پره؛ صبر کن Muse‌ت اینا رو جواب بده بعد بفرست.");
+    await send("⏳ صف پره؛ کمی صبر کن.");
   } else {
-    await send("امروز به سقف پیام رسیدی؛ فردا دوباره امتحان کن.");
+    await send("سقف امروز تموم شد؛ فردا بیا 🌙");
   }
 }
 
@@ -766,15 +775,15 @@ export default {
             "UPDATE users SET bot_id = ?, bot_username = ? WHERE telegram_id = ?")
             .bind(botId, body.username || null, ownerId).run();
           await tgSend(env, ownerId,
-            `✅ ربات شخصی تو وصل شد: @${body.username || ""}\nروش بزن و اونجا پیام بده؛ اگه هنوز Muse‌ت رو وصل نکردی، توی ربات خودت /connect بزن.`,
-            body.username ? { markup: { inline_keyboard: [[{ text: "🤖 رفتن به ربات من", url: `https://t.me/${body.username}` }]] } } : {});
+            `✅ رباتت وصل شد: @${body.username || ""}`,
+            body.username ? { markup: { inline_keyboard: [[{ text: "🤖 رفتن به ربات من", url: `https://t.me/${body.username}`, style: "success" }]] } } : {});
           return json({ ok: true });
         }
         if (path === "/admin/managed/fail" && req.method === "POST") {
           await env.DB.prepare("UPDATE managed_pending SET status='failed', error=? WHERE bot_id=?")
             .bind(String(body.error || "failed").slice(0, 200), Number(body.bot_id)).run();
           if (body.owner_id) await tgSend(env, Number(body.owner_id),
-            "⚠️ رباتت ساخته شد ولی وصل کردنش انجام نشد. دوباره /mybot رو بزن.");
+            "⚠️ وصل نشد؛ دوباره دکمه ربات من رو بزن.", { markup: MENU_MARKUP });
           return json({ ok: true });
         }
         if (path === "/admin/attachments/pending" && req.method === "GET") {

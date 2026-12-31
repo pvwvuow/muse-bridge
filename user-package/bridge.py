@@ -28,10 +28,14 @@ Allow approvals only in the Muse app). Honest trust limit: the bridge
 server operator can technically read and inject queue messages —
 restricted mode + main-chat confirmation is the mitigation.
 
+Security mirror: every Telegram exchange is also logged in the
+owner's main Muse chat (time, owner message, reply) — see INSTALL.md.
+
 Optional strict mode (`bridge.py strict on`): locally generated
 one-time codes, one per message, verified locally; server never sees
 the list and cannot forge instructions. Off by default.
 """
+import datetime
 import hashlib
 import json
 import os
@@ -251,6 +255,18 @@ def cmd_heartbeat(mid, claim):
     sys.exit(0 if status == 200 else 1)
 
 
+def sent_fields(created_at):
+    """Mirror-log timestamp for a queued Telegram message: epoch plus
+    HH:MM in this Muse's local timezone (TZ env / system zone)."""
+    try:
+        ts=int(created_at)
+    except (TypeError,ValueError):
+        return {"sent_at": None, "sent_time_local": None, "timezone": None}
+    dt=datetime.datetime.fromtimestamp(ts).astimezone()
+    return {"sent_at": ts, "sent_time_local": dt.strftime("%H:%M"),
+            "timezone": os.environ.get("TZ") or dt.tzname()}
+
+
 def cmd_poll():
     import secrets as _secrets
     # Same session across internal retries: a lost poll response returns
@@ -269,6 +285,7 @@ def cmd_poll():
                               "event": r.get("event"), "session_until": r.get("session_until"),
                               "attachment": m.get("attachment"),
                               "attachment_status": m.get("attachment_status"),
+                              **sent_fields(m.get("created_at")),
                               "otp_remaining": remaining}, ensure_ascii=False))
             if remaining < OTP_LOW:
                 print(f"WARNING: only {remaining} one-time codes left — run bridge.py refill in main chat", file=sys.stderr)
@@ -278,6 +295,7 @@ def cmd_poll():
             print(json.dumps({"id": m["id"], "claim_token": m["claim_token"],
                               "verified": False, "reason": r["reason"],
                               "event": r.get("event"),
+                              **sent_fields(m.get("created_at")),
                               "otp_remaining": remaining}, ensure_ascii=False))
     if not data["messages"]:
         print("[]")
