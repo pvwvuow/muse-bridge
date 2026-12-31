@@ -33,7 +33,11 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at    INTEGER NOT NULL,
   reply_text    TEXT,
   replied_at    INTEGER,
-  bot_id        INTEGER                           -- which bot received it
+  bot_id        INTEGER,                          -- which bot received it
+  attachment_json TEXT,
+  attachment_status TEXT,
+  thinking_outbound_id TEXT,
+  thinking_tg_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user_status ON messages(telegram_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_tg_dedupe ON messages(telegram_id, tg_message_id) WHERE tg_message_id IS NOT NULL;
@@ -57,7 +61,10 @@ CREATE TABLE IF NOT EXISTS outbound (
   created_at  INTEGER NOT NULL,
   sent_at     INTEGER,
   bot_id      INTEGER,                          -- send via this managed bot
-  markup_json TEXT                              -- inline keyboard JSON
+  markup_json TEXT,                             -- inline keyboard JSON
+  kind        TEXT NOT NULL DEFAULT 'send',     -- send|edit|delete|answer_callback|chat_action|photo
+  payload_json TEXT,
+  tg_message_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_status ON outbound(status, created_at);
 
@@ -84,4 +91,12 @@ CREATE TABLE IF NOT EXISTS managed_pending (
   status TEXT NOT NULL DEFAULT 'pending', -- pending|done|failed
   error TEXT,
   created_at INTEGER NOT NULL
+);
+
+-- Attachment bytes chunked in D1 (R2 needs dashboard enablement;
+-- chunk store works everywhere, max 10MB, scrubbed after reply).
+CREATE TABLE IF NOT EXISTS file_chunks (
+  key TEXT NOT NULL, idx INTEGER NOT NULL, chunk BLOB NOT NULL,
+  content_type TEXT, created_at INTEGER NOT NULL,
+  PRIMARY KEY (key, idx)
 );

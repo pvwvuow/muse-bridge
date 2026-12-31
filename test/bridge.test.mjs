@@ -412,3 +412,66 @@ test("managed bot: /mybot link, creation pending, ack, child webhook owner-only"
   rows = env._db.prepare("SELECT text, bot_id FROM outbound WHERE chat_id=888").all();
   assert.ok(rows.some((r) => r.bot_id === 424242 && r.text.includes("کد اتصالم:")), "owner connect via child bot");
 });
+
+test("panel UX: menu callback, photo attachment, thinking edit, reply-photo", async () => {
+  const env = makeEnv({ WEBHOOK_SECRET: "whsec" });
+  const wh = { "x-telegram-bot-api-secret-token": "whsec" };
+  const key = await pairUser(env, 111);
+  const auth = { authorization: `Bearer ${key}` };
+  const upd = (id, extra) => ({ update_id: id, message: {
+    message_id: id, chat: { id: 111, type: "private" },
+    from: { id: 111, username: "panel" }, ...extra } });
+
+  // menu on /start + callback to status
+  await call(env, "POST", "/tg/webhook", { body: upd(1, { text: "/start" }), headers: wh });
+  let rows = env._db.prepare("SELECT markup_json FROM outbound WHERE chat_id=111").all();
+  assert.ok(rows.some((r) => (r.markup_json || "").includes("menu:mybot")), "inline menu sent");
+  await call(env, "POST", "/tg/webhook", { headers: wh, body: { update_id: 2,
+    callback_query: { id: "cb1", from: { id: 111, username: "panel" },
+      message: { message_id: 1, chat: { id: 111, type: "private" } }, data: "menu:status" } } });
+  rows = env._db.prepare("SELECT kind, text FROM outbound WHERE chat_id=111").all();
+  assert.ok(rows.some((r) => r.kind === "answer_callback"), "callback answered");
+  assert.ok(rows.some((r) => r.text.includes("وصلی")), "status via menu");
+
+  // photo in -> queued with attachment + thinking indicator
+  await call(env, "POST", "/tg/webhook", { headers: wh, body: upd(3, {
+    caption: "این چیه؟", photo: [{ file_id: "small", file_size: 100 },
+                                 { file_id: "big", file_size: 5000 }] }) });
+  rows = env._db.prepare("SELECT kind, text FROM outbound WHERE chat_id=111").all();
+  assert.ok(rows.some((r) => r.text.includes("فکر می‌کنم")), "thinking indicator");
+  const poll = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  const m = poll.messages[0];
+  assert.equal(m.attachment.kind, "photo");
+  assert.equal(m.attachment.file_id, "big");
+  assert.equal(m.text, "این چیه؟");
+
+  // sender uploads bytes; Muse downloads; reply edits thinking message
+  const up = await worker.fetch(new Request(`https://bridge.test/admin/attachments/${m.id}`, {
+    method: "POST", headers: { "x-admin-secret": "test-admin", "content-type": "image/jpeg" },
+    body: new Uint8Array([1, 2, 3, 4]) }), env);
+  assert.equal(up.status, 200);
+  const dl = await worker.fetch(new Request(`https://bridge.test/api/file/${m.id}`,
+    { headers: auth }), env);
+  assert.equal(dl.status, 200);
+  assert.deepEqual([...new Uint8Array(await dl.arrayBuffer())], [1, 2, 3, 4]);
+  await call(env, "POST", "/api/reply", { headers: auth,
+    body: { id: m.id, claim_token: m.claim_token, text: "یه عکسه" } });
+  rows = env._db.prepare("SELECT kind, text, payload_json FROM outbound WHERE chat_id=111").all();
+  assert.ok(rows.some((r) => r.kind === "edit" && r.text === "یه عکسه"), "reply edits thinking");
+  const gone = await worker.fetch(new Request(`https://bridge.test/api/file/${m.id}`,
+    { headers: auth }), env);
+  assert.equal(gone.status, 404, "attachment scrubbed after reply");
+
+  // reply-photo out
+  await call(env, "POST", "/tg/webhook", { headers: wh, body: upd(4, { text: "عکس بفرست" }) });
+  const poll2 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  const m2 = poll2.messages[0];
+  const rp = await worker.fetch(new Request("https://bridge.test/api/reply-photo", {
+    method: "POST", headers: { ...auth, "content-type": "image/jpeg",
+      "x-message-id": m2.id, "x-claim-token": m2.claim_token,
+      "x-caption": encodeURIComponent("بفرما") },
+    body: new Uint8Array([9, 9, 9]) }), env);
+  assert.equal(rp.status, 200);
+  rows = env._db.prepare("SELECT kind, text FROM outbound WHERE chat_id=111").all();
+  assert.ok(rows.some((r) => r.kind === "photo" && r.text === "بفرما"), "photo reply queued");
+});

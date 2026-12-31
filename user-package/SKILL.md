@@ -55,3 +55,13 @@ from Telegram.
 - Poll 401 = disconnected/revoked: disable the hook and tell the owner
   in the main chat to /connect again in the bot if they want it back.
 - Full install guide: https://muse-bridge.stagmusic4.workers.dev/install
+
+## Media (panel UX)
+- Owner can send photo/file/voice/audio/video (max 10MB). Poll lines
+  carry `attachment` + `attachment_status`; download BEFORE replying:
+  `bridge.py file <id> <out_path>` (waits while sender fetches it).
+  Attachment bytes are scrubbed from the bridge after your reply.
+- Reply with a photo: `bridge.py reply-photo <id> <claim> <path> [caption]`.
+- While you work, Telegram shows a thinking message that edits into
+  your reply. Reply JSON may include `buttons` ([[{text,url}]]) and
+  `parse_mode:"HTML"` via the API; plain reply text is default.

@@ -46,6 +46,18 @@ Bot Management Mode با `scripts/enable_managed_bots.py` فعال شد
 مهاجرت بعدی به Cloudflare خودش اختیاریه ([MIGRATE.md](MIGRATE.md))؛
 اونجا توکن ربات شخصی خودش از مسیر امن به Worker خودش منتقل می‌شه.
 
+## UX پنل: منو، فکرکردن، عکس و فایل 🎛️
+
+- منوی دکمه‌ای در /start و /menu: اتصال، ربات شخصی، وضعیت، نسخه
+  شخصی، راهنما، قطع اتصال (callback_query).
+- نشان «🤔 دارم فکر می‌کنم…» هنگام صف‌شدن پیام؛ جواب Muse همان
+  پیام را ویرایش می‌کند (نه پیام اضافه) + chat action تایپینگ.
+- عکس/فایل/صدا/ویدیو تا ۱۰ مگابایت: sender از تلگرام دانلود و در
+  ذخیره chunked دیتابیس می‌گذارد، Muse کاربر با
+  `bridge.py file <id> <out>` می‌گیردش؛ بعد از جواب پاک می‌شود.
+- جواب عکسی: `bridge.py reply-photo <id> <claim> <path> [caption]`.
+- جواب متنی می‌تواند دکمه لینکی و قالب HTML داشته باشد.
+
 ## وضعیت زنده
 - Worker: https://muse-bridge.stagmusic4.workers.dev (اکانت Cloudflare
   stagmusic4، جدا از kiara-vocab-bot؛ هیچ سرویس زنده‌ای دست نخورده)

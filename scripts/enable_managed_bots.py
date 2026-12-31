@@ -44,7 +44,7 @@ def main():
                    input=secret, text=True, cwd=ROOT, check=True,
                    stdout=subprocess.DEVNULL)
     wh = tg("setWebhook", {"url": WEBHOOK_URL, "secret_token": secret,
-                           "allowed_updates": ["message", "managed_bot"]})
+                           "allowed_updates": ["message", "managed_bot", "callback_query"]})
     print("setWebhook:", wh.get("ok"), wh.get("description", ""))
     info = tg("getWebhookInfo", {})
     r = info.get("result") or {}

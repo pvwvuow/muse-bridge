@@ -12,6 +12,8 @@ Usage:
   bridge.py heartbeat <ID> <CLAIM>  # extend lease on long tasks
   bridge.py poll                 # queued messages (strict OTP checked locally if enabled)
   bridge.py reply <ID> <CLAIM> <TEXT...>
+  bridge.py file <ID> <OUT_PATH>   # download attachment owner sent
+  bridge.py reply-photo <ID> <CLAIM> <PHOTO_PATH> [CAPTION...]
   bridge.py ack <ID> <CLAIM>     # done, no reply
   bridge.py status               # local mode state (no server poll)
   bridge.py refill               # new batch of 100 codes (old batch invalid)
@@ -265,6 +267,8 @@ def cmd_poll():
             print(json.dumps({"id": m["id"], "claim_token": m["claim_token"],
                               "verified": True, "text": r["text"], "via": r.get("via"),
                               "event": r.get("event"), "session_until": r.get("session_until"),
+                              "attachment": m.get("attachment"),
+                              "attachment_status": m.get("attachment_status"),
                               "otp_remaining": remaining}, ensure_ascii=False))
             if remaining < OTP_LOW:
                 print(f"WARNING: only {remaining} one-time codes left — run bridge.py refill in main chat", file=sys.stderr)
@@ -277,6 +281,51 @@ def cmd_poll():
                               "otp_remaining": remaining}, ensure_ascii=False))
     if not data["messages"]:
         print("[]")
+
+
+def _raw_req(method, path, data=None, headers=None):
+    import urllib.error
+    r = urllib.request.Request(BASE + path, method=method, data=data,
+        headers={"authorization": f"Bearer {load_key()}",
+                 "user-agent": "muse-bridge-client/1.0", **(headers or {})})
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"https": proxy, "http": proxy} if proxy else {}))
+    try:
+        with opener.open(r, timeout=60) as resp:
+            return resp.status, resp.headers, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers, e.read()
+
+
+def cmd_file(mid, out_path):
+    """Download a Telegram attachment (photo/file/voice) the owner sent.
+    Bytes live on the bridge only until reply; download before replying."""
+    import time as _time
+    for attempt in range(6):
+        status, headers, blob = _raw_req("GET", f"/api/file/{mid}")
+        if status == 200:
+            with open(out_path, "wb") as f:
+                f.write(blob)
+            print(json.dumps({"ok": True, "path": out_path, "bytes": len(blob)}))
+            return
+        if status == 409 and attempt < 5:
+            _time.sleep(5)  # sender still fetching from Telegram
+            continue
+        sys.exit(f"file download failed ({status}): {blob[:160]!r}")
+
+
+def cmd_reply_photo(mid, claim, photo_path, caption=""):
+    import urllib.parse
+    data = open(photo_path, "rb").read()
+    if len(data) > 10 * 1024 * 1024:
+        sys.exit("photo over 10MB")
+    status, _, blob = _raw_req("POST", "/api/reply-photo", data=data, headers={
+        "content-type": "image/jpeg", "x-message-id": mid,
+        "x-claim-token": claim,
+        "x-caption": urllib.parse.quote(caption)})
+    print(blob.decode(errors="replace"))
+    sys.exit(0 if status == 200 else 1)
 
 
 def cmd_reply(mid, claim, text):
@@ -350,6 +399,10 @@ if __name__ == "__main__":
         cmd_poll()
     elif cmd == "reply":
         cmd_reply(rest[0], rest[1], " ".join(rest[2:]))
+    elif cmd == "file":
+        cmd_file(rest[0], rest[1])
+    elif cmd == "reply-photo":
+        cmd_reply_photo(rest[0], rest[1], rest[2], " ".join(rest[3:]))
     elif cmd == "ack":
         cmd_ack(rest[0], rest[1])
     elif cmd == "status":

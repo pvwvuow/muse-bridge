@@ -64,16 +64,55 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+async function queueOutbound(env, chatId, text, opts = {}) {
+  const id = randomToken("out_");
+  await env.DB.prepare(
+    "INSERT INTO outbound (id, chat_id, text, status, created_at, bot_id, markup_json, kind, payload_json) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?)"
+  ).bind(id, chatId, String(text || "").slice(0, 4096), now(), opts.botId || null,
+         opts.markup ? JSON.stringify(opts.markup) : null,
+         opts.kind || "send",
+         opts.payload ? JSON.stringify(opts.payload) : null).run();
+  return id;
+}
+
+// Attachment byte store: R2 if bound, else D1 chunks (1MB rows).
+const fileStore = {
+  async put(env, key, bytes, contentType) {
+    if (env.FILES) return env.FILES.put(key, bytes, { httpMetadata: { contentType } });
+    await env.DB.prepare("DELETE FROM file_chunks WHERE key = ?").bind(key).run();
+    const buf = new Uint8Array(bytes);
+    for (let i = 0, idx = 0; i < buf.length; i += 1024 * 1024, idx++) {
+      await env.DB.prepare(
+        "INSERT INTO file_chunks (key, idx, chunk, content_type, created_at) VALUES (?, ?, ?, ?, ?)")
+        .bind(key, idx, buf.slice(i, i + 1024 * 1024).buffer, contentType, now()).run();
+    }
+  },
+  async get(env, key) {
+    if (env.FILES) {
+      const obj = await env.FILES.get(key);
+      return obj ? { body: obj.body, contentType: obj.httpMetadata?.contentType } : null;
+    }
+    const rows = await env.DB.prepare(
+      "SELECT chunk, content_type FROM file_chunks WHERE key = ? ORDER BY idx ASC").bind(key).all();
+    if (!rows.results?.length) return null;
+    const parts = rows.results.map((r) => new Uint8Array(r.chunk));
+    const total = parts.reduce((a, b) => a + b.length, 0);
+    const buf = new Uint8Array(total); let off = 0;
+    for (const part of parts) { buf.set(part, off); off += part.length; }
+    return { body: buf, contentType: rows.results[0].content_type };
+  },
+  async delete(env, key) {
+    if (env.FILES) return env.FILES.delete(key);
+    await env.DB.prepare("DELETE FROM file_chunks WHERE key = ?").bind(key).run();
+  },
+};
+
 async function tgSend(env, chatId, text, opts = {}) {
   if (!env.BOT_TOKEN || opts.botId) {
     // Child (managed) bots: token lives only on the VM sender.
     // Relay mode (@Aimuse_Aibot): token stays in Muse Secure Vault on
     // the VM; queue for the local sender, which sends via surrogate.
-    const id = randomToken("out_");
-    await env.DB.prepare(
-      "INSERT INTO outbound (id, chat_id, text, status, created_at, bot_id, markup_json) VALUES (?, ?, ?, 'queued', ?, ?, ?)"
-    ).bind(id, chatId, String(text).slice(0, 4096), now(), opts.botId || null,
-           opts.markup ? JSON.stringify(opts.markup) : null).run();
+    const id = await queueOutbound(env, chatId, text, opts);
     return { ok: true, relayed: true, outbound_id: id };
   }
   // Direct mode: try direct twice, then fall back to outbound relay
@@ -84,17 +123,17 @@ async function tgSend(env, chatId, text, opts = {}) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: chatId, text: String(text).slice(0, 4096),
-                               ...(opts.markup ? { reply_markup: opts.markup } : {}) }),
+                               ...(opts.markup ? { reply_markup: opts.markup } : {}),
+                               ...(opts.parseMode ? { parse_mode: opts.parseMode } : {}) }),
       });
-      if (r.ok) return { ok: true, direct: true };
+      if (r.ok) {
+        const data = await r.json().catch(() => ({}));
+        return { ok: true, direct: true, tg_message_id: data?.result?.message_id || null };
+      }
       if (r.status < 500 && r.status !== 429) break;
     } catch (e) { /* transient */ }
   }
-  const id = randomToken("out_");
-  await env.DB.prepare(
-    "INSERT INTO outbound (id, chat_id, text, status, created_at, bot_id, markup_json) VALUES (?, ?, ?, 'queued', ?, ?, ?)"
-  ).bind(id, chatId, String(text).slice(0, 4096), now(), opts.botId || null,
-         opts.markup ? JSON.stringify(opts.markup) : null).run();
+  const id = await queueOutbound(env, chatId, text, opts);
   return { ok: true, relayed: true, outbound_id: id, direct_failed: true };
 }
 
@@ -142,6 +181,7 @@ async function cleanup(env) {
   await env.DB.prepare("DELETE FROM messages WHERE (status IN ('done','expired') AND COALESCE(replied_at, created_at) < ?) OR created_at < ?").bind(cutoff, cutoff).run();
   await env.DB.prepare("DELETE FROM outbound WHERE created_at < ? AND status IN ('sent','failed')").bind(cutoff).run();
   await env.DB.prepare("DELETE FROM seen_updates WHERE at < ?").bind(cutoff).run();
+  await env.DB.prepare("DELETE FROM file_chunks WHERE created_at < ?").bind(now() - 86400).run();
 }
 
 async function purgeUserQueue(env, telegramId, chatId) {
@@ -149,7 +189,7 @@ async function purgeUserQueue(env, telegramId, chatId) {
   if (chatId) await env.DB.prepare("DELETE FROM outbound WHERE chat_id = ? AND status IN ('queued','claimed')").bind(chatId).run();
 }
 
-async function queueMessage(env, telegramId, chatId, tgMessageId, text, botId = null) {
+async function queueMessage(env, telegramId, chatId, tgMessageId, text, botId = null, attachment = null) {
   const t = now();
   const user = await env.DB.prepare("SELECT * FROM users WHERE telegram_id = ?")
     .bind(telegramId).first();
@@ -165,13 +205,24 @@ async function queueMessage(env, telegramId, chatId, tgMessageId, text, botId = 
   if (pending.c >= MAX_PENDING) return { ok: false, reason: "queue_full" };
   const id = randomToken("msg_");
   const ins = await env.DB.prepare(
-    "INSERT OR IGNORE INTO messages (id, telegram_id, tg_message_id, text, status, created_at, bot_id) VALUES (?, ?, ?, ?, 'queued', ?, ?)"
-  ).bind(id, telegramId, tgMessageId || null, String(text).slice(0, MAX_TEXT), t, botId).run();
+    "INSERT OR IGNORE INTO messages (id, telegram_id, tg_message_id, text, status, created_at, bot_id, attachment_json, attachment_status) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?)"
+  ).bind(id, telegramId, tgMessageId || null, String(text).slice(0, MAX_TEXT), t, botId,
+         attachment ? JSON.stringify(attachment) : null,
+         attachment ? "pending" : "none").run();
   if (ins.meta && ins.meta.changes === 0) return { ok: true, id: null, deduped: true };
   await env.DB.prepare("UPDATE users SET day_key = ?, day_count = ? WHERE telegram_id = ?")
     .bind(dayKey, dayCount + 1, telegramId).run();
   return { ok: true, id };
 }
+
+const MENU_MARKUP = { inline_keyboard: [
+  [{ text: "🔗 اتصال Muse", callback_data: "menu:connect" },
+   { text: "🤖 ربات شخصی من", callback_data: "menu:mybot" }],
+  [{ text: "📊 وضعیت", callback_data: "menu:status" },
+   { text: "🏠 نسخه شخصی", callback_data: "menu:migrate" }],
+  [{ text: "❓ راهنما", callback_data: "menu:help" },
+   { text: "✂️ قطع اتصال", callback_data: "menu:disconnect" }],
+]};
 
 const HELP_FA =
   "سلام! 👋 با این ربات از تلگرام با Muse خودت حرف می‌زنی.\n\n" +
@@ -195,6 +246,44 @@ async function registerManagedPending(env, creator, botUser) {
     `🤖 رباتت ساخته شد: @${botUser.username || ""}\nدارم وصلش می‌کنم؛ چند لحظه دیگه همین‌جا خبرت می‌کنم.`);
 }
 
+function extractAttachment(msg) {
+  const cap = (msg.caption || "").slice(0, 1000);
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    const ph = msg.photo[msg.photo.length - 1];
+    return { kind: "photo", file_id: ph.file_id, file_size: ph.file_size || 0,
+             mime: "image/jpeg", name: "photo.jpg", caption: cap };
+  }
+  if (msg.document) return { kind: "document", file_id: msg.document.file_id,
+    file_size: msg.document.file_size || 0, mime: msg.document.mime_type || "application/octet-stream",
+    name: (msg.document.file_name || "file").slice(0, 120), caption: cap };
+  if (msg.voice) return { kind: "voice", file_id: msg.voice.file_id,
+    file_size: msg.voice.file_size || 0, mime: msg.voice.mime_type || "audio/ogg",
+    name: "voice.ogg", caption: cap, duration: msg.voice.duration };
+  if (msg.audio) return { kind: "audio", file_id: msg.audio.file_id,
+    file_size: msg.audio.file_size || 0, mime: msg.audio.mime_type || "audio/mpeg",
+    name: (msg.audio.file_name || "audio.mp3").slice(0, 120), caption: cap };
+  if (msg.video) return { kind: "video", file_id: msg.video.file_id,
+    file_size: msg.video.file_size || 0, mime: msg.video.mime_type || "video/mp4",
+    name: (msg.video.file_name || "video.mp4").slice(0, 120), caption: cap };
+  return null;
+}
+
+async function handleCallback(env, update, origin, botCtx = null) {
+  const cb = update.callback_query;
+  if (!cb?.from || !cb.message?.chat) return;
+  if (botCtx && cb.from.id !== botCtx.owner_id) return;
+  const sendOpts = botCtx ? { botId: botCtx.bot_id } : {};
+  await queueOutbound(env, cb.message.chat.id, "", { ...sendOpts, kind: "answer_callback",
+    payload: { callback_query_id: cb.id } });
+  const action = String(cb.data || "").replace("menu:", "");
+  const cmd = { connect: "/connect", mybot: "/mybot", status: "/status",
+                migrate: "/migrate", help: "/help", disconnect: "/disconnect" }[action];
+  if (!cmd) return;
+  await handleTelegramUpdate(env, { update_id: update.update_id, message: {
+    message_id: cb.message.message_id, chat: cb.message.chat, from: cb.from, text: cmd } },
+    origin, botCtx);
+}
+
 async function handleTelegramUpdate(env, update, origin, botCtx = null) {
   if (update.managed_bot?.bot && update.managed_bot?.user) {
     await registerManagedPending(env, update.managed_bot.user, update.managed_bot.bot);
@@ -216,8 +305,8 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
   const chatId = msg.chat.id;
   const text = (msg.text || "").trim();
 
-  if (text === "/start" || text === "/help") {
-    await send(HELP_FA);
+  if (text === "/start" || text === "/help" || text === "/menu") {
+    await send(HELP_FA, { markup: MENU_MARKUP });
     return;
   }
   if (text === "/connect") {
@@ -292,12 +381,26 @@ async function handleTelegramUpdate(env, update, origin, botCtx = null) {
     await send("اتصال قطع شد. هر وقت خواستی با /connect دوباره وصل شو.");
     return;
   }
-  if (!text) {
-    await send("فعلاً فقط پیام متنی می‌تونم به Muse‌ت برسونم.");
+  const attachment = extractAttachment(msg);
+  if (!text && !attachment) {
+    await send("این نوع پیام رو فعلاً نمی‌تونم برسونم؛ متن، عکس، فایل یا صدا بفرست.");
     return;
   }
-  const res = await queueMessage(env, telegramId, chatId, msg.message_id, text, botCtx?.bot_id || null);
-  if (res.ok) {
+  if (attachment && attachment.file_size > 10 * 1024 * 1024) {
+    await send("⚠️ فایل بزرگ‌تر از ۱۰ مگابایته و نمی‌تونم برسونمش.");
+    return;
+  }
+  const res = await queueMessage(env, telegramId, chatId, msg.message_id,
+    text || attachment.caption || "", botCtx?.bot_id || null, attachment);
+  if (res.ok && res.id) {
+    // Thinking indicator: edited into the reply when Muse answers.
+    const thinking = await tgSend(env, chatId, "🤔 دارم فکر می‌کنم…", sendOpts);
+    await env.DB.prepare(
+      "UPDATE messages SET thinking_outbound_id = ?, thinking_tg_id = ? WHERE id = ?")
+      .bind(thinking.outbound_id || null, thinking.tg_message_id || null, res.id).run();
+    await queueOutbound(env, chatId, "", { ...sendOpts, kind: "chat_action",
+      payload: { action: attachment?.kind === "photo" ? "upload_photo" : "typing" } });
+  } else if (res.ok) {
     await send("📩 رسید به Muse‌ت؛ جوابش همین‌جا میاد.");
   } else if (res.reason === "unconfirmed") {
     await send("⏳ هنوز اتصال رو در چت اصلی Muse خودت تأیید نکردی؛ پیامت صف نشد. اول اونجا تأیید کن، بعد دوباره بفرست.");
@@ -340,7 +443,8 @@ export default {
         ).bind(update.update_id).first();
         if (seen) return json({ ok: true, deduped: true });
         // Mark seen only AFTER success; failure -> Telegram retries.
-        await handleTelegramUpdate(env, update, url.origin);
+        if (update.callback_query) await handleCallback(env, update, url.origin);
+        else await handleTelegramUpdate(env, update, url.origin);
         await env.DB.prepare(
           "INSERT OR IGNORE INTO seen_updates (update_id, at) VALUES (?, ?)"
         ).bind(update.update_id, now()).run();
@@ -359,8 +463,9 @@ export default {
         const seen = await env.DB.prepare("SELECT update_id FROM seen_updates WHERE update_id = ?")
           .bind(update.update_id).first();
         if (seen) return json({ ok: true, deduped: true });
-        await handleTelegramUpdate(env, update, url.origin,
-          { bot_id: botRow.bot_id, owner_id: botRow.owner_id, username: botRow.username });
+        const ctx = { bot_id: botRow.bot_id, owner_id: botRow.owner_id, username: botRow.username };
+        if (update.callback_query) await handleCallback(env, update, url.origin, ctx);
+        else await handleTelegramUpdate(env, update, url.origin, ctx);
         await env.DB.prepare("INSERT OR IGNORE INTO seen_updates (update_id, at) VALUES (?, ?)")
           .bind(update.update_id, now()).run();
         return json({ ok: true });
@@ -440,7 +545,7 @@ export default {
           "UPDATE messages SET status = 'expired' WHERE telegram_id = ? AND status = 'queued' AND created_at < ?"
         ).bind(user.telegram_id, t - QUEUE_TTL_S).run();
         const rows = await env.DB.prepare(
-          "SELECT id, text, tg_message_id, created_at FROM messages WHERE telegram_id = ? AND status = 'queued' ORDER BY created_at ASC LIMIT 5"
+          "SELECT id, text, tg_message_id, created_at, attachment_json, attachment_status FROM messages WHERE telegram_id = ? AND status = 'queued' ORDER BY created_at ASC LIMIT 5"
         ).bind(user.telegram_id).all();
         // Poll-session idempotency: if the poll response is lost in
         // transit, the client's retry with the same X-Poll-Session gets
@@ -453,7 +558,9 @@ export default {
             "UPDATE messages SET status = 'claimed', claim_token = ?, claim_session = ?, claimed_at = ?, lease_until = ? WHERE id = ? AND status = 'queued'"
           ).bind(token, session, t, t + CLAIM_LEASE_S, row.id).run();
           if (upd.meta && upd.meta.changes === 1) {
-            claimed.push({ id: row.id, text: row.text, claim_token: token, created_at: row.created_at });
+            claimed.push({ id: row.id, text: row.text, claim_token: token, created_at: row.created_at,
+                         attachment: row.attachment_json ? JSON.parse(row.attachment_json) : null,
+                         attachment_status: row.attachment_status });
           }
         }
         if (session) {
@@ -487,9 +594,78 @@ export default {
           if (prev && prev.status === "done") return json({ ok: true, already_replied: true });
           return json({ ok: false, error: "claim_mismatch_or_done" }, 409);
         }
-        const msgRow = await env.DB.prepare("SELECT bot_id FROM messages WHERE id = ?").bind(body.id).first();
-        const sent = await tgSend(env, user.chat_id, text, { botId: msgRow?.bot_id || null });
+        const msgRow = await env.DB.prepare(
+          "SELECT bot_id, thinking_outbound_id, thinking_tg_id, attachment_json FROM messages WHERE id = ?").bind(body.id).first();
+        const markup = Array.isArray(body.buttons) && body.buttons.length
+          ? { inline_keyboard: body.buttons.map((row) => (Array.isArray(row) ? row : [row])
+              .filter((b) => b && b.text && b.url).map((b) => ({ text: String(b.text).slice(0, 64), url: String(b.url) })))
+              .filter((row) => row.length) } : null;
+        let sent;
+        if (env.BOT_TOKEN && !msgRow?.bot_id && msgRow?.thinking_tg_id) {
+          const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/editMessageText`, {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: user.chat_id, message_id: msgRow.thinking_tg_id,
+              text, ...(markup ? { reply_markup: markup } : {}),
+              ...(body.parse_mode === "HTML" ? { parse_mode: "HTML" } : {}) }),
+          }).catch(() => null);
+          sent = r?.ok ? { ok: true, direct: true }
+            : await tgSend(env, user.chat_id, text, { markup });
+        } else if (msgRow?.thinking_outbound_id) {
+          const oid = await queueOutbound(env, user.chat_id, text,
+            { botId: msgRow.bot_id || null, kind: "edit", markup,
+              payload: { thinking_outbound_id: msgRow.thinking_outbound_id,
+                         parse_mode: body.parse_mode === "HTML" ? "HTML" : null } });
+          sent = { ok: true, relayed: true, outbound_id: oid };
+        } else {
+          sent = await tgSend(env, user.chat_id, text,
+            { botId: msgRow?.bot_id || null, markup, parseMode: body.parse_mode === "HTML" ? "HTML" : null });
+        }
+        // Privacy scrub: attachment bytes deleted after reply.
+        try { await fileStore.delete(env, "att/" + body.id); } catch (e) {}
+        await env.DB.prepare("UPDATE messages SET attachment_json = NULL WHERE id = ?").bind(body.id).run();
         return json({ ok: true, delivered: sent.ok && !sent.relayed, queued_for_relay: !!sent.relayed, delivery_note: sent.skipped || sent.error || undefined });
+      }
+
+      const fileMatch = path.match(/^\/api\/file\/([A-Za-z0-9_]+)$/);
+      if (fileMatch && req.method === "GET") {
+        const user = await authUser(env, req);
+        if (!user) return json({ ok: false, error: "unauthorized" }, 401);
+        const msgRow = await env.DB.prepare(
+          "SELECT attachment_json, attachment_status FROM messages WHERE id = ? AND telegram_id = ?")
+          .bind(fileMatch[1], user.telegram_id).first();
+        if (!msgRow?.attachment_json) return json({ ok: false, error: "no_attachment" }, 404);
+        if (msgRow.attachment_status !== "ready")
+          return json({ ok: false, error: "not_ready", status: msgRow.attachment_status }, 409);
+        const obj = await fileStore.get(env, "att/" + fileMatch[1]);
+        if (!obj) return json({ ok: false, error: "gone" }, 410);
+        const att = JSON.parse(msgRow.attachment_json);
+        return new Response(obj.body, { headers: {
+          "content-type": att.mime || "application/octet-stream",
+          "x-file-name": encodeURIComponent(att.name || "file") } });
+      }
+
+      if (path === "/api/reply-photo" && req.method === "POST") {
+        const user = await authUser(env, req);
+        if (!user) return json({ ok: false, error: "unauthorized" }, 401);
+        const msgId = req.headers.get("x-message-id") || "";
+        const claim = req.headers.get("x-claim-token") || "";
+        const caption = decodeURIComponent(req.headers.get("x-caption") || "").slice(0, 1024);
+        const bytes = await req.arrayBuffer();
+        if (!msgId || !claim || bytes.byteLength === 0) return json({ ok: false, error: "bad_request" }, 400);
+        if (bytes.byteLength > 10 * 1024 * 1024) return json({ ok: false, error: "too_large" }, 413);
+        const upd = await env.DB.prepare(
+          `UPDATE messages SET status = 'done', text = '', reply_text = NULL, replied_at = ?
+           WHERE id = ? AND telegram_id = ? AND status = 'claimed' AND claim_token = ?`)
+          .bind(now(), msgId, user.telegram_id, claim).run();
+        if (!upd.meta || upd.meta.changes !== 1) return json({ ok: false, error: "claim_mismatch_or_done" }, 409);
+        const msgRow = await env.DB.prepare(
+          "SELECT bot_id, thinking_outbound_id FROM messages WHERE id = ?").bind(msgId).first();
+        await fileStore.put(env, "out/" + msgId, bytes,
+          req.headers.get("content-type") || "image/jpeg");
+        const oid = await queueOutbound(env, user.chat_id, caption,
+          { botId: msgRow?.bot_id || null, kind: "photo",
+            payload: { r2_key: "out/" + msgId, thinking_outbound_id: msgRow?.thinking_outbound_id || null } });
+        return json({ ok: true, queued_for_relay: true, outbound_id: oid });
       }
 
       if (path === "/api/ack" && req.method === "POST") {
@@ -527,7 +703,9 @@ export default {
             !timingSafeEqual(req.headers.get("x-admin-secret") || "", env.ADMIN_SECRET)) {
           return json({ ok: false, error: "unauthorized" }, 401);
         }
-        const body = await req.json().catch(() => ({}));
+        const isBinaryUpload = req.method === "POST" &&
+          /^\/admin\/attachments\/[A-Za-z0-9_]+$/.test(path) && !path.endsWith("/fail");
+        const body = isBinaryUpload ? {} : await req.json().catch(() => ({}));
         if (path === "/admin/issue-code" && req.method === "POST") {
           if (!body.telegram_id) return json({ ok: false, error: "telegram_id required" }, 400);
           const code = await issuePairingCode(
@@ -545,7 +723,7 @@ export default {
             "UPDATE outbound SET status='queued', claim_token=NULL WHERE status='claimed' AND claimed_at < ?"
           ).bind(t - 300).run();
           const rows = await env.DB.prepare(
-            "SELECT id, chat_id, text, bot_id, markup_json FROM outbound WHERE status='queued' AND COALESCE(next_attempt_at, 0) <= ? ORDER BY created_at ASC, rowid ASC LIMIT 20"
+            "SELECT id, chat_id, text, bot_id, markup_json, kind, payload_json FROM outbound WHERE status='queued' AND COALESCE(next_attempt_at, 0) <= ? ORDER BY created_at ASC, rowid ASC LIMIT 20"
           ).bind(t).all();
           const claimed = [];
           for (const row of rows.results || []) {
@@ -561,9 +739,9 @@ export default {
           const okSend = body.ok === true;
           const upd = await env.DB.prepare(
             okSend
-              ? "UPDATE outbound SET status='sent', text='', sent_at=? WHERE id=? AND status='claimed' AND claim_token=?"
+              ? "UPDATE outbound SET status='sent', text='', sent_at=?, tg_message_id=? WHERE id=? AND status='claimed' AND claim_token=?"
               : "UPDATE outbound SET status=CASE WHEN attempts>=8 THEN 'failed' ELSE 'queued' END, claim_token=NULL, last_error=?, next_attempt_at=? + attempts*60 WHERE id=? AND status='claimed' AND claim_token=?"
-          ).bind(...(okSend ? [now(), body.id, body.claim_token]
+          ).bind(...(okSend ? [now(), body.tg_message_id || null, body.id, body.claim_token]
                             : [String(body.error || "send_failed").slice(0, 200), now(), body.id, body.claim_token])).run();
           if (!upd.meta || upd.meta.changes !== 1) return json({ ok: false, error: "claim_mismatch" }, 409);
           return json({ ok: true });
@@ -597,6 +775,34 @@ export default {
             .bind(String(body.error || "failed").slice(0, 200), Number(body.bot_id)).run();
           if (body.owner_id) await tgSend(env, Number(body.owner_id),
             "⚠️ رباتت ساخته شد ولی وصل کردنش انجام نشد. دوباره /mybot رو بزن.");
+          return json({ ok: true });
+        }
+        if (path === "/admin/attachments/pending" && req.method === "GET") {
+          const rows = await env.DB.prepare(
+            `SELECT id, bot_id, attachment_json FROM messages
+             WHERE attachment_status = 'pending' AND attachment_json IS NOT NULL
+             ORDER BY created_at ASC LIMIT 10`).all();
+          return json({ ok: true, pending: (rows.results || []).map((r) => ({
+            id: r.id, bot_id: r.bot_id, attachment: JSON.parse(r.attachment_json) })) });
+        }
+        const attUp = path.match(/^\/admin\/attachments\/([A-Za-z0-9_]+)$/);
+        if (attUp && req.method === "POST") {
+          const bytes = await req.arrayBuffer();
+          if (bytes.byteLength > 10 * 1024 * 1024) return json({ ok: false, error: "too_large" }, 413);
+          await fileStore.put(env, "att/" + attUp[1], bytes,
+            req.headers.get("content-type") || "application/octet-stream");
+          await env.DB.prepare("UPDATE messages SET attachment_status='ready' WHERE id=?").bind(attUp[1]).run();
+          return json({ ok: true, bytes: bytes.byteLength });
+        }
+        if (attUp && req.method === "GET") {
+          // Sender fetches outbound photo bytes to deliver via Telegram.
+          const obj = await fileStore.get(env, "out/" + attUp[1]);
+          if (!obj) return json({ ok: false, error: "gone" }, 410);
+          return new Response(obj.body, { headers: {
+            "content-type": obj.contentType || "image/jpeg" } });
+        }
+        if (path === "/admin/attachments/fail" && req.method === "POST") {
+          await env.DB.prepare("UPDATE messages SET attachment_status='failed' WHERE id=?").bind(body.id).run();
           return json({ ok: true });
         }
         if (path === "/admin/stats" && req.method === "GET") {

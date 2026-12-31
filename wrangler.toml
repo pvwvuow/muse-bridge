@@ -26,3 +26,5 @@ enabled = true
 
 [triggers]
 crons = ["17 3 * * *"]  # daily retention cleanup
+
+# Attachment bytes: D1 chunk store (no R2 enablement needed).

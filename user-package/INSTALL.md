@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/pvwvuow/muse-bridge/main/user-packa
 sha256sum ~/workspace/muse-bridge/bridge.py ~/workspace/muse-bridge/hook-check.sh
 ```
 هش‌های مورد انتظار این نسخه:
-- bridge.py: `a26fe9b55575ad9e99b22c68c226058def8d0b06be71e37d7a336645ee79d3e5`
+- bridge.py: `8366f6f84bc9b350330ddb638bfbcdeb8852a269c931e7d8aff374ebd73263f9`
 - hook-check.sh: `bb9418d5e60e1c709f482b4cc279b93f3c5b5679d904d6260703a06ca0100c45`
 اگه هش نخوند، نصب رو متوقف کن و به صاحب اکانت خبر بده (ممکنه نسخه
 جدیدتر منتشر شده باشه؛ هش تازه رو از ریپو بررسی کن، کورکورانه ادامه نده).
