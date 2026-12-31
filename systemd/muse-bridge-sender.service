@@ -1,15 +1,18 @@
 [Unit]
 Description=Muse Bridge outbound Telegram relay sender (@Aimuse_Aibot)
-Documentation=file:///path/to/muse-bridge/README.md
+Documentation=file:///home/hatch/workspace/muse-bridge/README.md
 StartLimitIntervalSec=600
 StartLimitBurst=10
 
 [Service]
 Type=simple
-WorkingDirectory=/path/to/muse-bridge
-Environment=HOME=/path/to/home
+WorkingDirectory=/home/hatch/workspace/muse-bridge
+Environment=HOME=/home/hatch
+Environment=HTTP_PROXY=http://hatch-egress-proxy:3128 HTTPS_PROXY=http://hatch-egress-proxy:3128
+Environment=http_proxy=http://hatch-egress-proxy:3128 https_proxy=http://hatch-egress-proxy:3128
 Environment=NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
-ExecStart=/usr/bin/python3 /path/to/muse-bridge/scripts/outbound_sender.py --loop --interval 20
+Environment=SSL_CERT_FILE=/run/hatch/egress-tls/ca-bundle.pem REQUESTS_CA_BUNDLE=/run/hatch/egress-tls/ca-bundle.pem
+ExecStart=/usr/bin/python3 /home/hatch/workspace/muse-bridge/scripts/outbound_sender.py --loop --interval 5
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=30

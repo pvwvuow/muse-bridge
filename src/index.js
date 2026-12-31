@@ -727,22 +727,34 @@ export default {
           return json(res, res.ok ? 200 : 409);
         }
         if (path === "/admin/outbound" && req.method === "GET") {
-          const t = now();
-          await env.DB.prepare(
-            "UPDATE outbound SET status='queued', claim_token=NULL WHERE status='claimed' AND claimed_at < ?"
-          ).bind(t - 300).run();
-          const rows = await env.DB.prepare(
-            "SELECT id, chat_id, text, bot_id, markup_json, kind, payload_json FROM outbound WHERE status='queued' AND COALESCE(next_attempt_at, 0) <= ? ORDER BY created_at ASC, rowid ASC LIMIT 20"
-          ).bind(t).all();
-          const claimed = [];
-          for (const row of rows.results || []) {
-            const token = randomToken("oclm_");
-            const upd = await env.DB.prepare(
-              "UPDATE outbound SET status='claimed', claim_token=?, claimed_at=?, attempts=attempts+1 WHERE id=? AND status='queued'"
-            ).bind(token, t, row.id).run();
-            if (upd.meta && upd.meta.changes === 1) claimed.push({ ...row, claim_token: token });
+          // Long-poll: ?wait=<seconds> (max 25) holds the request until a
+          // message is queued, so the relay sender delivers in ~1s instead
+          // of waiting out a fixed poll interval. wait=0/absent = instant.
+          const waitS = Math.min(25, Math.max(0,
+            Number(url.searchParams.get("wait")) || 0));
+          const deadline = Date.now() + waitS * 1000;
+          for (;;) {
+            const t = now();
+            await env.DB.prepare(
+              "UPDATE outbound SET status='queued', claim_token=NULL WHERE status='claimed' AND claimed_at < ?"
+            ).bind(t - 300).run();
+            const rows = await env.DB.prepare(
+              "SELECT id, chat_id, text, bot_id, markup_json, kind, payload_json FROM outbound WHERE status='queued' AND COALESCE(next_attempt_at, 0) <= ? ORDER BY created_at ASC, rowid ASC LIMIT 20"
+            ).bind(t).all();
+            const claimed = [];
+            for (const row of rows.results || []) {
+              const token = randomToken("oclm_");
+              const upd = await env.DB.prepare(
+                "UPDATE outbound SET status='claimed', claim_token=?, claimed_at=?, attempts=attempts+1 WHERE id=? AND status='queued'"
+              ).bind(token, t, row.id).run();
+              if (upd.meta && upd.meta.changes === 1) claimed.push({ ...row, claim_token: token });
+            }
+            if (claimed.length || Date.now() >= deadline) {
+              return json({ ok: true, messages: claimed });
+            }
+            await new Promise((r) => setTimeout(r,
+              Math.min(400, Math.max(0, deadline - Date.now()))));
           }
-          return json({ ok: true, messages: claimed });
         }
         if (path === "/admin/outbound/ack" && req.method === "POST") {
           const okSend = body.ok === true;

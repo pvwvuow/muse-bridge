@@ -2,8 +2,10 @@
 """Outbound relay sender for Muse Bridge on @Aimuse_Aibot.
 
 Worker queues Telegram replies in D1 (it never holds the bot token).
-This sender polls /admin/outbound, sends each via the Secure Vault
-surrogate (custom.muse-iran-bot), and acks. Token never printed/stored.
+This sender long-polls /admin/outbound?wait=20 (Worker holds the
+request until a message lands, so delivery is ~1s, not a fixed
+interval), sends each via the Secure Vault surrogate
+(custom.muse-iran-bot), and acks. Token never printed/stored.
 Run once (cron/systemd timer) or with --loop for continuous polling.
 """
 from __future__ import annotations
@@ -60,14 +62,15 @@ def admin_secret() -> str:
     return ADMIN_SECRET_FILE.read_text(encoding="utf-8").strip()
 
 
-def worker(method: str, path: str, payload: dict | None = None) -> dict:
+def worker(method: str, path: str, payload: dict | None = None,
+           timeout: int = 30) -> dict:
     req = urllib.request.Request(
         BASE + path,
         data=json.dumps(payload).encode() if payload is not None else None,
         headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 muse-bridge-sender", "x-admin-secret": admin_secret()},
         method=method,
     )
-    with _open(req, 30) as r:
+    with _open(req, timeout) as r:
         return json.loads(r.read().decode())
 
 
@@ -329,10 +332,13 @@ def process_attachments() -> int:
     return done
 
 
-def run_once() -> int:
+def run_once(wait: int = 0) -> int:
     process_managed_pending()
     process_attachments()
-    data = worker("GET", "/admin/outbound")
+    # Long-poll: Worker holds up to `wait`s and returns the moment a
+    # message is queued. Timeout must exceed the hold + proxy overhead.
+    data = worker("GET", f"/admin/outbound?wait={wait}",
+                  timeout=wait + 25)
     sent = 0
     for m in data.get("messages", []):
         try:
@@ -361,16 +367,18 @@ def run_once() -> int:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--loop", action="store_true")
-    ap.add_argument("--interval", type=int, default=20)
+    # --interval is now only the error backoff; normal pacing is the
+    # 20s long-poll hold inside run_once.
+    ap.add_argument("--interval", type=int, default=5)
     a = ap.parse_args()
     if a.loop:
         while True:
             try:
-                n = run_once()
+                n = run_once(wait=20)
                 if n:
                     print(f"sent {n}", flush=True)
             except Exception as e:
                 print(f"sender error: {e}", file=sys.stderr, flush=True)
-            time.sleep(a.interval)
+                time.sleep(a.interval)
     else:
         print(f"sent {run_once()}")

@@ -279,6 +279,35 @@ test("outbound relay: reply queued, sender claims and acks", async () => {
   assert.equal(row.status, "sent");
 });
 
+test("outbound long-poll: holds when empty, returns fast on message", async () => {
+  const env = makeEnv();
+  const admin = { headers: { "x-admin-secret": "test-admin" } };
+  // Empty queue: wait=1 holds ~1s then returns empty.
+  let t0 = Date.now();
+  const empty = await (await call(env, "GET", "/admin/outbound?wait=1", admin)).json();
+  assert.equal(empty.messages.length, 0);
+  assert.ok(Date.now() - t0 >= 900, "long-poll must hold when empty");
+  // Message landing mid-hold returns immediately, well before wait=10.
+  t0 = Date.now();
+  const pending = call(env, "GET", "/admin/outbound?wait=10", admin)
+    .then((r) => r.json());
+  await new Promise((r) => setTimeout(r, 300));
+  env._db.prepare(
+    "INSERT INTO outbound (id, chat_id, text, status, created_at) VALUES ('ob_lp', 111, 'fast', 'queued', ?)"
+  ).run(Math.floor(Date.now() / 1000));
+  const got = await pending;
+  assert.equal(got.messages.length, 1);
+  assert.equal(got.messages[0].text, "fast");
+  assert.ok(Date.now() - t0 < 3000, "long-poll must return on message, not at deadline");
+  // wait is clamped: absurd values do not hang (message already claimed,
+  // so this returns empty only after the 25s cap — just check auth path
+  // with wait=0 stays instant).
+  t0 = Date.now();
+  const instant = await (await call(env, "GET", "/admin/outbound?wait=0", admin)).json();
+  assert.equal(instant.messages.length, 0);
+  assert.ok(Date.now() - t0 < 1000);
+});
+
 test("anti-hijack: unconfirmed pairing queues/polls/peeks nothing", async () => {
   const env = makeEnv({ WEBHOOK_SECRET: "whsec" });
   const issued = await (await call(env, "POST", "/admin/issue-code", {
