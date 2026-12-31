@@ -23,8 +23,8 @@
 
 ## Modes
 - Default: NO codes. Pairing binds the Telegram account; plain messages
-  are owner instructions in restricted mode (sensitive/state-changing/
-  external/spend/delete/secret actions confirm in main Muse chat;
+  are owner instructions in restricted mode (normal tasks run directly;
+  spend/delete/send/publish/security/secret actions confirm in main chat;
   Allow only in app). Honest limit: restricted mode is a text
   instruction, not a technical guarantee; operator can read/inject
   queue messages and deny service.

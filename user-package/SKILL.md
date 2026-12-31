@@ -9,9 +9,9 @@ The owner connected this Muse to a Telegram bot through Muse Bridge
 (reverse bridge): this Muse polls the bridge server outbound; the bot
 never logs into this account. Default mode has NO codes: plain
 Telegram messages are owner instructions in RESTRICTED mode
-(harmless/read-only/normal tasks; sensitive/state-changing/external/
-spend/delete/secret actions confirm in main chat first; Allow only in
-app). Honest limit: server operator can read/inject queue messages;
+(normal tasks run directly; only spending, deleting, sending or
+publishing to others, account/security changes and revealing secrets
+confirm in main chat first; Allow only in app). Honest limit: server operator can read/inject queue messages;
 restricted mode is a text instruction, NOT a technical guarantee.
 Pairing activates nothing until the owner confirms the bound Telegram
 username/id in the main chat (`bridge.py confirm`) — anti-hijack.

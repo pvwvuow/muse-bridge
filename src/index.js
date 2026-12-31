@@ -170,10 +170,9 @@ async function queueMessage(env, telegramId, chatId, tgMessageId, text) {
 }
 
 const HELP_FA =
-  "سلام! 👋 این ربات پل بین تلگرام و Muse خودته.\n\n" +
-  "با /connect یه کد اتصال می‌گیری، اون رو به Muse خودت می‌دی و بعدش همین‌جا عادی پیام می‌دی؛ هیچ کدی لازم نیست. Muse تو در حالت محدود کار می‌کنه: کارهای عادی رو انجام می‌ده، کار حساس رو اول در چت اصلی Muse ازت تأیید می‌گیره.\n\n" +
-  "⚠️ شفاف بگیم: پیام‌ها از سرور ما رد می‌شن و صاحب سرور از نظر فنی می‌تونه متن رو ببینه یا پیام جعلی بذاره. «حالت محدود» دستور متنی به Muse توئه و اجبار فنی نداره؛ تأیید کار حساس در چت اصلی برای همینه. حالت سخت‌گیرانه اختیاری کد یک‌بارمصرف هم به سالم‌بودن bridge.py بستگی داره؛ نصب از ریپوی عمومی با بررسی هش انجام می‌شه.\n\n" +
-  "🔒 ما هیچ‌وقت وارد اکانت Muse تو نمی‌شیم و رمزت رو نمی‌گیریم؛ Muse خودت به سرور ما وصل می‌شه.\n" +
+  "سلام! 👋 با این ربات از تلگرام با Muse خودت حرف می‌زنی.\n\n" +
+  "اتصال سه قدمه:\n۱. /connect رو بزن\n۲. پیامی که می‌گیری رو برای Muse خودت بفرست\n۳. وقتی Muse پرسید این اکانت تلگرام توئه، بگو «آره»\n\n" +
+  "🔒 رمز Muse تو رو نمی‌گیریم. متن پیام‌ها از سرور ما رد می‌شه و صاحب سرور از نظر فنی می‌تونه ببینه یا تغییرش بده؛ پس رمز و اطلاعات حساس نفرست.\n" +
   "دستورها: /connect اتصال • /status وضعیت • /disconnect قطع اتصال";
 
 async function handleTelegramUpdate(env, update) {
@@ -194,11 +193,13 @@ async function handleTelegramUpdate(env, update) {
     const again = user && user.status === "connected"
       ? "\n\n⚠️ قبلاً وصل بودی؛ با این کد جدید، اتصال قبلی جایگزین می‌شه."
       : "";
+    const me = (msg.from.username ? `@${msg.from.username} ` : "") + `(آیدی ${telegramId})`;
     await tgSend(env, chatId,
-      `کد اتصال تو: ${code}\n⏳ تا ۱۵ دقیقه معتبره.\n\n` +
-      "این متن رو کپی کن و به Muse خودت بفرست:\n\n" +
-      `«می‌خوام Muse‌م رو به ربات تلگرام وصل کنم. این راهنما رو بخون و دقیق اجرا کن: ${env.PUBLIC_BASE_URL || ""}/install و کد اتصالم اینه: ${code}»` +
-      again);
+      "پیام بعدی رو کامل کپی کن و برای Muse خودت بفرست (تا ۱۵ دقیقه معتبره).\n\n" +
+      `وقتی Muse ازت تأیید خواست، اکانت باید این باشه: ${me}\n` +
+      "این پیام رو برای کس دیگه‌ای نفرست." + again);
+    await tgSend(env, chatId,
+      `می‌خوام Muse‌م رو به ربات تلگرام خودم وصل کنم. این راهنما رو بخون و اجرا کن: ${env.PUBLIC_BASE_URL || ""}/install کد اتصالم: ${code}`);
     return;
   }
   if (text === "/status") {
@@ -461,7 +462,7 @@ export default {
             "UPDATE outbound SET status='queued', claim_token=NULL WHERE status='claimed' AND claimed_at < ?"
           ).bind(t - 300).run();
           const rows = await env.DB.prepare(
-            "SELECT id, chat_id, text FROM outbound WHERE status='queued' AND COALESCE(next_attempt_at, 0) <= ? ORDER BY created_at ASC LIMIT 20"
+            "SELECT id, chat_id, text FROM outbound WHERE status='queued' AND COALESCE(next_attempt_at, 0) <= ? ORDER BY created_at ASC, rowid ASC LIMIT 20"
           ).bind(t).all();
           const claimed = [];
           for (const row of rows.results || []) {

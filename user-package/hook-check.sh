@@ -7,6 +7,7 @@ source "$HATCH_HOOK_RUNTIME"
 
 BASE="${MUSE_BRIDGE_URL:-https://muse-bridge.stagmusic4.workers.dev}"
 PEEK_FILE="${MUSE_BRIDGE_CONFIG_DIR:-$HOME/.config/muse-bridge}/peek_key"
+HATCH_HOOK_STATE_DIR="${HATCH_HOOK_STATE_DIR:-$HOME/hooks/state}"
 STATE="$HATCH_HOOK_STATE_DIR/last-wake"
 mkdir -p "$HATCH_HOOK_STATE_DIR"
 
@@ -24,6 +25,7 @@ if [ -z "$PENDING" ]; then
   exit 0
 fi
 if [ "$PENDING" -eq 0 ]; then
+  [ "${HATCH_HOOK_DRY_RUN:-0}" = "1" ] || rm -f "$STATE"
   silent "queue empty" '{"pending":0}'
   exit 0
 fi

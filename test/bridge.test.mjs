@@ -177,9 +177,10 @@ test("telegram webhook: /connect issues code, message queues, dedupe, secret che
     assert.equal((await call(env, "POST", "/tg/webhook", { body: upd(1, "/connect") })).status, 403);
     const wh = { "x-telegram-bot-api-secret-token": "whsec" };
     await call(env, "POST", "/tg/webhook", { body: upd(1, "/connect"), headers: wh });
-    const codeMsg = sent.find((s) => s.text.includes("کد اتصال"));
+    const codeMsg = sent.find((s) => s.text.includes("کد اتصالم:"));
     assert.ok(codeMsg, "pairing code message sent");
-    const code = codeMsg.text.match(/کد اتصال تو: ([A-Z2-9]{4}-[A-Z2-9]{4})/)[1];
+    const code = codeMsg.text.match(/کد اتصالم: ([A-Z2-9]{4}-[A-Z2-9]{4})/)[1];
+    assert.ok(sent.some((s) => s.text.includes("@tester")), "identity shown in first message");
     // duplicate update deduped
     const dup = await (await call(env, "POST", "/tg/webhook", { body: upd(1, "/connect"), headers: wh })).json();
     assert.equal(dup.deduped, true);
