@@ -1,0 +1,8 @@
+# Secrets the Deploy-to-Cloudflare setup page will ask for.
+# BOT_TOKEN: your own Telegram bot token from @BotFather (/newbot).
+BOT_TOKEN=
+# WEBHOOK_SECRET: long random string (e.g. openssl rand -hex 32);
+# your Muse uses the same value when calling Telegram setWebhook.
+WEBHOOK_SECRET=
+# ADMIN_SECRET: another long random string for admin/test endpoints.
+ADMIN_SECRET=

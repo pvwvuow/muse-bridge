@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS users (
   connected_at  INTEGER,
   last_poll_at  INTEGER,
   day_key       TEXT,
-  day_count     INTEGER NOT NULL DEFAULT 0
+  day_count     INTEGER NOT NULL DEFAULT 0,
+  bot_id        INTEGER,                          -- managed personal bot
+  bot_username  TEXT
 );
 CREATE TABLE IF NOT EXISTS messages (
   id            TEXT PRIMARY KEY,
@@ -30,7 +32,8 @@ CREATE TABLE IF NOT EXISTS messages (
   lease_until   INTEGER,                         -- heartbeat-extendable claim lease
   created_at    INTEGER NOT NULL,
   reply_text    TEXT,
-  replied_at    INTEGER
+  replied_at    INTEGER,
+  bot_id        INTEGER                           -- which bot received it
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user_status ON messages(telegram_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_tg_dedupe ON messages(telegram_id, tg_message_id) WHERE tg_message_id IS NOT NULL;
@@ -52,8 +55,33 @@ CREATE TABLE IF NOT EXISTS outbound (
   last_error  TEXT,
   next_attempt_at INTEGER,                       -- retry backoff
   created_at  INTEGER NOT NULL,
-  sent_at     INTEGER
+  sent_at     INTEGER,
+  bot_id      INTEGER,                          -- send via this managed bot
+  markup_json TEXT                              -- inline keyboard JSON
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_status ON outbound(status, created_at);
 
 -- Retention: delivered message/reply text scrubbed on done; rows deleted after 7 days (cleanup() + daily cron).
+
+-- Managed Bots (one-tap personal bot, Peekaboo model): user taps
+-- /mybot in the manager bot, Telegram creates their own bot, manager
+-- receives managed_bot update. Child token never stored in D1: the VM
+-- sender fetches it via getManagedBotToken (vault surrogate) and keeps
+-- it in a mode-600 local file; Worker only stores the webhook secret
+-- hash. Child webhook: /tg/child/<bot_id>.
+CREATE TABLE IF NOT EXISTS managed_bots (
+  bot_id INTEGER PRIMARY KEY,
+  owner_id INTEGER NOT NULL,
+  username TEXT,
+  webhook_secret_hash TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS managed_pending (
+  bot_id INTEGER PRIMARY KEY,
+  owner_id INTEGER NOT NULL,
+  username TEXT,
+  status TEXT NOT NULL DEFAULT 'pending', -- pending|done|failed
+  error TEXT,
+  created_at INTEGER NOT NULL
+);

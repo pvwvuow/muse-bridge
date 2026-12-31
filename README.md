@@ -5,6 +5,47 @@
 اکانت Muse کاربر نمی‌شه و هیچ رمز/کوکی/توکن Muse به سمت ما نمیاد.
 تأییدهای Allow فقط داخل اپ Muse زده می‌شن.
 
+## مدل دو مرحله‌ای: شروع فوری، بعد نسخه شخصی 🏠
+
+**مرحله ۱ — شروع فوری:** روی ربات و سرور ما وصل می‌شی (/connect)،
+بدون هیچ راه‌اندازی و بدون BotFather. **مرحله ۲ — نسخه شخصی:**
+هر وقت خواستی با `/migrate` در ربات، Muse خودت پل رو روی
+Cloudflare و ربات شخصی خودت نصب و تست می‌کنه و بعد از سرور ما
+جدا می‌شی ([MIGRATE.md](MIGRATE.md)). توکن ربات مشترک رو نمی‌شه
+به یک کاربر تحویل داد، پس مهاجرت یعنی ربات شخصی خودت.
+
+نصب مستقیم نسخه شخصی از اول هم ممکنه. دو راه:
+
+**راه ۱ — Muse خودت نصبش می‌کنه (پیشنهادی):** متن
+[SELFHOST.md](SELFHOST.md) رو به Muse خودت بده. خودش سورس رو
+می‌گیره، روی Cloudflare تو deploy می‌کنه، سکرت‌ها و وب‌هوک رو ست
+می‌کنه و وصلش می‌کنه. تو فقط ربات رو در @BotFather می‌سازی، ورود
+Cloudflare رو تأیید می‌کنی و توکن ربات رو از مسیر امن می‌دی.
+
+**راه ۲ — دکمه یک‌کلیکه Cloudflare:**
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/pvwvuow/muse-bridge)
+
+دکمه ریپو رو روی اکانت تو کپی می‌کنه، دیتابیس D1 رو خودکار می‌سازه،
+سکرت‌ها رو در صفحه راه‌اندازی ازت می‌گیره و deploy می‌کنه (اسکیما با
+`npm run deploy` اعمال می‌شه). بعدش Muse تو باید وب‌هوک تلگرام رو
+ست کنه و اتصال رو کامل کنه — مراحلش در [SELFHOST.md](SELFHOST.md)
+قدم ۵ تا ۷ هست.
+
+## ربات شخصی با یک تپ (Managed Bots) 🤖
+
+مثل Peekaboo: کاربر داخل @Aimuse_Aibot دستور `/mybot` رو می‌زنه،
+دکمه «ساخت ربات من» رو تپ می‌کنه، تلگرام ربات شخصی خودش رو می‌سازه
+(بدون BotFather و بدون توکن دستی) و ما خودکار وصلش می‌کنیم:
+وب‌هوک ربات فرزند روی همین Worker (`/tg/child/<bot_id>`)، صف و
+pairing همون قبلی، جواب‌ها از ربات شخصی خودش. ربات فرزند فقط به
+صاحبش جواب می‌ده. توکن فرزند در D1 ذخیره نمی‌شه؛ sender روی VM با
+`getManagedBotToken` می‌گیرتش و در فایل mode 600 نگه می‌داره.
+Bot Management Mode با `scripts/enable_managed_bots.py` فعال شد
+(`setMySettings can_manage_bots` + وب‌هوک با `managed_bot`).
+مهاجرت بعدی به Cloudflare خودش اختیاریه ([MIGRATE.md](MIGRATE.md))؛
+اونجا توکن ربات شخصی خودش از مسیر امن به Worker خودش منتقل می‌شه.
+
 ## وضعیت زنده
 - Worker: https://muse-bridge.stagmusic4.workers.dev (اکانت Cloudflare
   stagmusic4، جدا از kiara-vocab-bot؛ هیچ سرویس زنده‌ای دست نخورده)

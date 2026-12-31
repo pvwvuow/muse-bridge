@@ -359,3 +359,56 @@ test("disconnect purges queue; retention cleanup deletes old rows", async () => 
   await call(env, "GET", "/api/poll", { headers: { authorization: `Bearer ${key2}` } });
   assert.equal(env._db.prepare("SELECT COUNT(*) AS c FROM messages WHERE id='old'").get().c, 0);
 });
+
+test("/migrate gives migration guide text; /help mentions two-stage", async () => {
+  const env = makeEnv({ WEBHOOK_SECRET: "whsec" }); // relay mode: replies queue in outbound
+  const upd = (id, text) => ({
+    update_id: id,
+    message: { message_id: id, chat: { id: 777, type: "private" }, from: { id: 777, username: "migrator" }, text },
+  });
+  const wh = { "x-telegram-bot-api-secret-token": "whsec" };
+  await call(env, "POST", "/tg/webhook", { body: upd(1, "/migrate"), headers: wh });
+  await call(env, "POST", "/tg/webhook", { body: upd(2, "/help"), headers: wh });
+  const rows = env._db.prepare("SELECT text FROM outbound WHERE chat_id=777").all();
+  assert.ok(rows.some((r) => r.text.includes("MIGRATE.md")), "migration guide link sent");
+  assert.ok(rows.some((r) => r.text.includes("تا وقتی نسخه شخصی تست نشده قطع نکن")), "keep old connection until tested");
+  assert.ok(rows.some((r) => r.text.includes("/migrate")), "help lists /migrate");
+});
+
+test("managed bot: /mybot link, creation pending, ack, child webhook owner-only", async () => {
+  const env = makeEnv({ WEBHOOK_SECRET: "whsec" });
+  const wh = { "x-telegram-bot-api-secret-token": "whsec" };
+  const upd = (id, text, from = 888) => ({
+    update_id: id,
+    message: { message_id: id, chat: { id: from, type: "private" }, from: { id: from, username: "ownerx" }, text },
+  });
+  await call(env, "POST", "/tg/webhook", { body: upd(1, "/mybot"), headers: wh });
+  let rows = env._db.prepare("SELECT text, markup_json FROM outbound WHERE chat_id=888").all();
+  assert.ok(rows.some((r) => (r.markup_json || "").includes("t.me/newbot/Aimuse_Aibot/ownerx_muse_bot")), "one-tap link");
+
+  // Telegram managed_bot update -> pending for sender
+  await call(env, "POST", "/tg/webhook", {
+    body: { update_id: 2, managed_bot: { user: { id: 888, username: "ownerx" }, bot: { id: 424242, username: "ownerx_muse_bot" } } },
+    headers: wh,
+  });
+  const pend = await (await call(env, "GET", "/admin/managed/pending", {
+    headers: { "x-admin-secret": "test-admin" } })).json();
+  assert.equal(pend.pending.length, 1);
+  assert.equal(pend.pending[0].bot_id, 424242);
+
+  // sender acks after setWebhook on child
+  const ack = await (await call(env, "POST", "/admin/managed/ack", {
+    body: { bot_id: 424242, owner_id: 888, username: "ownerx_muse_bot", webhook_secret: "childsecret" },
+    headers: { "x-admin-secret": "test-admin" } })).json();
+  assert.equal(ack.ok, true);
+
+  // child webhook: wrong secret rejected, stranger rejected, owner /connect works
+  assert.equal((await call(env, "POST", "/tg/child/424242", { body: upd(3, "/connect") })).status, 403);
+  const cwh = { "x-telegram-bot-api-secret-token": "childsecret" };
+  await call(env, "POST", "/tg/child/424242", { body: upd(4, "سلام", 999), headers: cwh });
+  rows = env._db.prepare("SELECT text, bot_id FROM outbound WHERE chat_id=999").all();
+  assert.ok(rows.some((r) => r.bot_id === 424242 && r.text.includes("شخصیه")), "stranger turned away via child bot");
+  await call(env, "POST", "/tg/child/424242", { body: upd(5, "/connect"), headers: cwh });
+  rows = env._db.prepare("SELECT text, bot_id FROM outbound WHERE chat_id=888").all();
+  assert.ok(rows.some((r) => r.bot_id === 424242 && r.text.includes("کد اتصالم:")), "owner connect via child bot");
+});

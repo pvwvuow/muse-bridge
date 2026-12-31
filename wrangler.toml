@@ -1,22 +1,24 @@
-# Muse reverse-bridge Worker — stagmusic4 Cloudflare account
-# (same account as kiara-vocab-bot; separate Worker + separate D1,
-# touches nothing live). Secrets via `wrangler secret put` only:
-#   BOT_TOKEN, WEBHOOK_SECRET, ADMIN_SECRET
+# Muse Bridge — self-host config (Deploy to Cloudflare / your own Muse).
+# No account_id / database_id on purpose: Wrangler auto-provisions the
+# D1 database on YOUR Cloudflare account and binds it as DB.
+# Secrets (set via setup page or `wrangler secret put`, never in git):
+#   BOT_TOKEN       your own Telegram bot token (@BotFather /newbot)
+#   WEBHOOK_SECRET  long random string; same value in setWebhook
+#   ADMIN_SECRET    long random string for admin/test endpoints
 name = "muse-bridge"
 main = "src/index.js"
 compatibility_date = "2026-12-24"
 workers_dev = true
-account_id = "<your-cloudflare-account-id>"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "muse-bridge"
-database_id = "<your-d1-database-id>"
+migrations_dir = "migrations"
 
 [vars]
-PUBLIC_BASE_URL = "https://muse-bridge.stagmusic4.workers.dev"
-# Test simulate endpoint; set to "0" and redeploy once the real
-# Telegram bot webhook is live.
+# PUBLIC_BASE_URL intentionally unset: the Worker derives its own
+# origin from the request, so /connect install text points at YOUR
+# Worker. Set it only behind a custom domain.
 ALLOW_SIMULATE = "0"
 
 [observability]

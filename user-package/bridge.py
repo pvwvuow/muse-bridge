@@ -39,8 +39,24 @@ import sys
 import time
 import urllib.request
 
-BASE = os.environ.get("MUSE_BRIDGE_URL", "https://muse-bridge.stagmusic4.workers.dev")
 CONFIG_DIR = os.environ.get("MUSE_BRIDGE_CONFIG_DIR") or os.path.expanduser("~/.config/muse-bridge")
+
+
+def _base_url():
+    # Self-host: ~/.config/muse-bridge/base_url holds the user's own
+    # Worker URL (written by their Muse at install). Env wins.
+    if os.environ.get("MUSE_BRIDGE_URL"):
+        return os.environ["MUSE_BRIDGE_URL"].rstrip("/")
+    try:
+        saved = open(os.path.join(CONFIG_DIR, "base_url")).read().strip()
+        if saved:
+            return saved.rstrip("/")
+    except OSError:
+        pass
+    return "https://muse-bridge.stagmusic4.workers.dev"
+
+
+BASE = _base_url()
 KEY_FILE = os.path.join(CONFIG_DIR, "key")
 PEEK_FILE = os.path.join(CONFIG_DIR, "peek_key")
 OTP_FILE = os.path.join(CONFIG_DIR, "otp.json")
@@ -309,7 +325,7 @@ def cmd_refill():
     print("Previous batch invalidated.")
 
 def cmd_disconnect():
-    for f in (KEY_FILE, PEEK_FILE, OTP_FILE):
+    for f in (KEY_FILE, PEEK_FILE, OTP_FILE, os.path.join(CONFIG_DIR, "base_url")):
         try:
             os.remove(f)
         except FileNotFoundError:

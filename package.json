@@ -1,0 +1,28 @@
+{
+  "name": "muse-bridge",
+  "private": true,
+  "description": "Telegram <-> your own Muse reverse bridge (Cloudflare Worker + D1)",
+  "scripts": {
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
+    "test": "node --test test/bridge.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.45.0"
+  },
+  "cloudflare": {
+    "bindings": {
+      "BOT_TOKEN": {
+        "description": "توکن ربات تلگرام خودت — از @BotFather با /newbot بسازش. فقط همین‌جا وارد کن، در چت نفرست."
+      },
+      "WEBHOOK_SECRET": {
+        "description": "یک رشته تصادفی بلند برای امن‌کردن وب‌هوک تلگرام (خودت بساز، مثلاً خروجی openssl rand -hex 32). Muse تو موقع setWebhook همین مقدار رو استفاده می‌کنه."
+      },
+      "ADMIN_SECRET": {
+        "description": "یک رشته تصادفی بلند دیگر برای endpointهای مدیریتی/تست."
+      },
+      "DB": {
+        "description": "دیتابیس D1 صف پیام‌ها — خودکار روی اکانت Cloudflare تو ساخته می‌شه."
+      }
+    }
+  }
+}
