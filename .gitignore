@@ -1,0 +1,4 @@
+.admin-secret
+.env*
+*.log
+__pycache__/

@@ -1,0 +1,260 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
+import worker from "../src/index.js";
+
+// Minimal D1 adapter over node:sqlite, same surface the Worker uses.
+function makeEnv(extra = {}) {
+  const db = new DatabaseSync(":memory:");
+  db.exec(readFileSync(new URL("../schema.sql", import.meta.url), "utf8"));
+  const DB = {
+    prepare(sql) {
+      let args = [];
+      const stmt = {
+        bind(...a) { args = a.map((v) => (v === undefined ? null : v)); return stmt; },
+        async first() { return db.prepare(sql).get(...args) || null; },
+        async all() { return { results: db.prepare(sql).all(...args) }; },
+        async run() {
+          const r = db.prepare(sql).run(...args);
+          return { meta: { changes: Number(r.changes) } };
+        },
+      };
+      return stmt;
+    },
+  };
+  return { DB, ADMIN_SECRET: "test-admin", ALLOW_SIMULATE: "1", PUBLIC_BASE_URL: "https://bridge.test", ...extra, _db: db };
+}
+
+const call = (env, method, path, { body, headers = {} } = {}) =>
+  worker.fetch(new Request("https://bridge.test" + path, {
+    method,
+    headers: { "content-type": "application/json", ...headers },
+    body: body ? JSON.stringify(body) : undefined,
+  }), env);
+
+async function pairUser(env, telegramId) {
+  const issued = await (await call(env, "POST", "/admin/issue-code", {
+    body: { telegram_id: telegramId }, headers: { "x-admin-secret": "test-admin" },
+  })).json();
+  assert.equal(issued.ok, true);
+  const paired = await (await call(env, "POST", "/api/pair", { body: { code: issued.code } })).json();
+  assert.equal(paired.ok, true);
+  assert.match(paired.api_key, /^mbk_/);
+  return paired.api_key;
+}
+
+test("health", async () => {
+  const env = makeEnv();
+  const r = await (await call(env, "GET", "/health")).json();
+  assert.equal(r.ok, true);
+  assert.equal(r.bot_configured, false);
+});
+
+test("pairing: code works once, wrong/expired rejected, key hashed at rest", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  // code reuse: issue another then try old flow — pairing_hash cleared after pair
+  const rows = env._db.prepare("SELECT * FROM users WHERE telegram_id=111").all();
+  assert.equal(rows[0].status, "connected");
+  assert.equal(rows[0].pairing_hash, null);
+  assert.ok(!rows[0].api_key_hash.includes(key), "raw key must not be stored");
+  const bad = await call(env, "POST", "/api/pair", { body: { code: "ZZZZ-ZZZZ" } });
+  assert.equal(bad.status, 401);
+  // expired code
+  const issued = await (await call(env, "POST", "/admin/issue-code", {
+    body: { telegram_id: 222 }, headers: { "x-admin-secret": "test-admin" },
+  })).json();
+  env._db.prepare("UPDATE users SET pairing_exp = 1 WHERE telegram_id=222").run();
+  const expired = await call(env, "POST", "/api/pair", { body: { code: issued.code } });
+  assert.equal(expired.status, 401);
+});
+
+test("auth rejection: no key / wrong key / revoked key", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  assert.equal((await call(env, "GET", "/api/poll")).status, 401);
+  assert.equal((await call(env, "GET", "/api/poll", { headers: { authorization: "Bearer mbk_wrong" } })).status, 401);
+  const ok = await call(env, "GET", "/api/poll", { headers: { authorization: `Bearer ${key}` } });
+  assert.equal(ok.status, 200);
+  await call(env, "POST", "/api/disconnect", { headers: { authorization: `Bearer ${key}` } });
+  assert.equal((await call(env, "GET", "/api/poll", { headers: { authorization: `Bearer ${key}` } })).status, 401);
+});
+
+test("queue claim/ack: claim once, reply once, no duplicates", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  const auth = { authorization: `Bearer ${key}` };
+  const sim = await (await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 111, text: "سلام، یه تسک دارم" }, headers: { "x-admin-secret": "test-admin" },
+  })).json();
+  assert.equal(sim.ok, true);
+  const poll1 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  assert.equal(poll1.messages.length, 1);
+  const m = poll1.messages[0];
+  assert.equal(m.text, "سلام، یه تسک دارم");
+  // second poll must not re-deliver a claimed message
+  const poll2 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  assert.equal(poll2.messages.length, 0);
+  // wrong claim token rejected
+  const wrong = await call(env, "POST", "/api/reply", {
+    body: { id: m.id, claim_token: "clm_nope", text: "جواب" }, headers: auth,
+  });
+  assert.equal(wrong.status, 409);
+  const reply = await (await call(env, "POST", "/api/reply", {
+    body: { id: m.id, claim_token: m.claim_token, text: "انجام شد ✅" }, headers: auth,
+  })).json();
+  assert.equal(reply.ok, true);
+  assert.equal(reply.delivered, false); // relay mode: queued, not direct
+  assert.equal(reply.queued_for_relay, true);
+  // double reply rejected
+  const again = await call(env, "POST", "/api/reply", {
+    body: { id: m.id, claim_token: m.claim_token, text: "دوباره" }, headers: auth,
+  });
+  assert.equal(again.status, 409);
+});
+
+test("stale claim is requeued after lease", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  const auth = { authorization: `Bearer ${key}` };
+  await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 111, text: "x" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  const p1 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  assert.equal(p1.messages.length, 1);
+  env._db.prepare("UPDATE messages SET claimed_at = claimed_at - 100000").run();
+  const p2 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  assert.equal(p2.messages.length, 1);
+  assert.notEqual(p2.messages[0].claim_token, p1.messages[0].claim_token);
+});
+
+test("isolation: two users never see each other's messages", async () => {
+  const env = makeEnv();
+  const keyA = await pairUser(env, 111);
+  const keyB = await pairUser(env, 222);
+  await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 111, text: "برای A" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  const pollB = await (await call(env, "GET", "/api/poll", { headers: { authorization: `Bearer ${keyB}` } })).json();
+  assert.equal(pollB.messages.length, 0);
+  const pollA = await (await call(env, "GET", "/api/poll", { headers: { authorization: `Bearer ${keyA}` } })).json();
+  assert.equal(pollA.messages.length, 1);
+  // B cannot reply to A's message even with A's claim token
+  const cross = await call(env, "POST", "/api/reply", {
+    body: { id: pollA.messages[0].id, claim_token: pollA.messages[0].claim_token, text: "هک" },
+    headers: { authorization: `Bearer ${keyB}` },
+  });
+  assert.equal(cross.status, 409);
+});
+
+test("telegram webhook: /connect issues code, message queues, dedupe, secret check", async () => {
+  const sent = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("api.telegram.org")) {
+      sent.push(JSON.parse(opts.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return origFetch(url, opts);
+  };
+  try {
+    const env = makeEnv({ BOT_TOKEN: "test-token", WEBHOOK_SECRET: "whsec" });
+    const upd = (id, text) => ({
+      update_id: id,
+      message: { message_id: id, chat: { id: 555, type: "private" }, from: { id: 555, username: "tester" }, text },
+    });
+    // wrong webhook secret
+    assert.equal((await call(env, "POST", "/tg/webhook", { body: upd(1, "/connect") })).status, 403);
+    const wh = { "x-telegram-bot-api-secret-token": "whsec" };
+    await call(env, "POST", "/tg/webhook", { body: upd(1, "/connect"), headers: wh });
+    const codeMsg = sent.find((s) => s.text.includes("کد اتصال"));
+    assert.ok(codeMsg, "pairing code message sent");
+    const code = codeMsg.text.match(/کد اتصال تو: ([A-Z2-9]{4}-[A-Z2-9]{4})/)[1];
+    // duplicate update deduped
+    const dup = await (await call(env, "POST", "/tg/webhook", { body: upd(1, "/connect"), headers: wh })).json();
+    assert.equal(dup.deduped, true);
+    // pair via API, then telegram message queues
+    const paired = await (await call(env, "POST", "/api/pair", { body: { code } })).json();
+    assert.equal(paired.ok, true);
+    await call(env, "POST", "/tg/webhook", { body: upd(2, "یه کار برام انجام بده"), headers: wh });
+    const poll = await (await call(env, "GET", "/api/poll", {
+      headers: { authorization: `Bearer ${paired.api_key}` },
+    })).json();
+    assert.equal(poll.messages.length, 1);
+    assert.equal(poll.messages[0].text, "یه کار برام انجام بده");
+    // reply delivered to telegram
+    const reply = await (await call(env, "POST", "/api/reply", {
+      body: { id: poll.messages[0].id, claim_token: poll.messages[0].claim_token, text: "چشم ✅" },
+      headers: { authorization: `Bearer ${paired.api_key}` },
+    })).json();
+    assert.equal(reply.delivered, true);
+    assert.ok(sent.some((s) => s.chat_id === 555 && s.text === "چشم ✅"));
+    // /disconnect revokes
+    await call(env, "POST", "/tg/webhook", { body: upd(3, "/disconnect"), headers: wh });
+    assert.equal((await call(env, "GET", "/api/poll", {
+      headers: { authorization: `Bearer ${paired.api_key}` },
+    })).status, 401);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("admin endpoints require secret; simulate can be disabled", async () => {
+  const env = makeEnv();
+  assert.equal((await call(env, "POST", "/admin/issue-code", { body: { telegram_id: 1 } })).status, 401);
+  const env2 = makeEnv({ ALLOW_SIMULATE: "0" });
+  const r = await call(env2, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 1, text: "x" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  assert.equal(r.status, 403);
+});
+
+test("poll session: lost response retry returns same claimed set", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 111, text: "x" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  const h = { authorization: `Bearer ${key}`, "x-poll-session": "sess-1" };
+  const p1 = await (await call(env, "GET", "/api/poll", { headers: h })).json();
+  const p2 = await (await call(env, "GET", "/api/poll", { headers: h })).json();
+  assert.equal(p1.messages.length, 1);
+  assert.equal(p2.messages.length, 1);
+  assert.equal(p2.messages[0].id, p1.messages[0].id);
+  assert.equal(p2.messages[0].claim_token, p1.messages[0].claim_token);
+  const p3 = await (await call(env, "GET", "/api/poll", {
+    headers: { authorization: `Bearer ${key}`, "x-poll-session": "sess-2" },
+  })).json();
+  assert.equal(p3.messages.length, 0);
+});
+
+test("outbound relay: reply queued, sender claims and acks", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  const auth = { authorization: `Bearer ${key}` };
+  await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 111, text: "hi" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  const poll = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  const m = poll.messages[0];
+  await call(env, "POST", "/api/reply", {
+    body: { id: m.id, claim_token: m.claim_token, text: "جواب رله" }, headers: auth,
+  });
+  assert.equal((await call(env, "GET", "/admin/outbound")).status, 401);
+  const out = await (await call(env, "GET", "/admin/outbound", {
+    headers: { "x-admin-secret": "test-admin" },
+  })).json();
+  const mine = out.messages.find((x) => x.text === "جواب رله");
+  assert.ok(mine); assert.equal(mine.chat_id, 111);
+  const badAck = await call(env, "POST", "/admin/outbound/ack", {
+    body: { id: mine.id, claim_token: "nope", ok: true }, headers: { "x-admin-secret": "test-admin" },
+  });
+  assert.equal(badAck.status, 409);
+  const ack = await (await call(env, "POST", "/admin/outbound/ack", {
+    body: { id: mine.id, claim_token: mine.claim_token, ok: true }, headers: { "x-admin-secret": "test-admin" },
+  })).json();
+  assert.equal(ack.ok, true);
+  const row = env._db.prepare("SELECT status FROM outbound WHERE id=?").get(mine.id);
+  assert.equal(row.status, "sent");
+});
