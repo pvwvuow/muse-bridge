@@ -24,7 +24,7 @@
 import { INSTALL_TEXT, BRIDGE_PY } from "./assets.js";
 
 const PAIRING_TTL_S = 15 * 60;
-const CLAIM_LEASE_S = 10 * 60;
+const CLAIM_LEASE_S = 30 * 60; // heartbeat extends; see /api/heartbeat
 const QUEUE_TTL_S = 7 * 24 * 3600;
 const MAX_PENDING = 20;
 const MAX_TEXT = 4000;
@@ -74,16 +74,24 @@ async function tgSend(env, chatId, text) {
     ).bind(id, chatId, String(text).slice(0, 4096), now()).run();
     return { ok: true, relayed: true, outbound_id: id };
   }
-  try {
-    const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: String(text).slice(0, 4096) }),
-    });
-    return { ok: r.ok };
-  } catch (e) {
-    return { ok: false, error: String(e) };
+  // Direct mode: try direct twice, then fall back to outbound relay
+  // queue so a failed send is retried instead of lost.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text: String(text).slice(0, 4096) }),
+      });
+      if (r.ok) return { ok: true, direct: true };
+      if (r.status < 500 && r.status !== 429) break;
+    } catch (e) { /* transient */ }
   }
+  const id = randomToken("out_");
+  await env.DB.prepare(
+    "INSERT INTO outbound (id, chat_id, text, status, created_at) VALUES (?, ?, ?, 'queued', ?)"
+  ).bind(id, chatId, String(text).slice(0, 4096), now()).run();
+  return { ok: true, relayed: true, outbound_id: id, direct_failed: true };
 }
 
 async function issuePairingCode(env, telegramId, chatId, username) {
@@ -100,22 +108,50 @@ async function issuePairingCode(env, telegramId, chatId, username) {
   return code;
 }
 
-async function authUser(env, req) {
+async function authUser(env, req, { allowUnconfirmed = false } = {}) {
   const auth = req.headers.get("authorization") || "";
   const key = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
   if (!key) return null;
   const hash = await sha256Hex("key:" + key);
+  const statuses = allowUnconfirmed ? "('connected','paired_unconfirmed')" : "('connected')";
   const user = await env.DB.prepare(
-    "SELECT * FROM users WHERE api_key_hash = ? AND status = 'connected'"
+    `SELECT * FROM users WHERE api_key_hash = ? AND status IN ${statuses}`
   ).bind(hash).first();
   return user || null;
+}
+
+async function authPeek(env, req) {
+  // Per-user peek token: count-only scope for the lightweight hook.
+  const auth = req.headers.get("authorization") || "";
+  const key = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  if (!key) return null;
+  const peekHash = await sha256Hex("peek:" + key);
+  const user = await env.DB.prepare(
+    "SELECT * FROM users WHERE peek_key_hash = ? AND status = 'connected'"
+  ).bind(peekHash).first();
+  if (user) return user;
+  return authUser(env, req);
+}
+
+async function cleanup(env) {
+  const cutoff = now() - QUEUE_TTL_S;
+  await env.DB.prepare("DELETE FROM messages WHERE (status IN ('done','expired') AND COALESCE(replied_at, created_at) < ?) OR created_at < ?").bind(cutoff, cutoff).run();
+  await env.DB.prepare("DELETE FROM outbound WHERE created_at < ? AND status IN ('sent','failed')").bind(cutoff).run();
+  await env.DB.prepare("DELETE FROM seen_updates WHERE at < ?").bind(cutoff).run();
+}
+
+async function purgeUserQueue(env, telegramId, chatId) {
+  await env.DB.prepare("DELETE FROM messages WHERE telegram_id = ? AND status IN ('queued','claimed')").bind(telegramId).run();
+  if (chatId) await env.DB.prepare("DELETE FROM outbound WHERE chat_id = ? AND status IN ('queued','claimed')").bind(chatId).run();
 }
 
 async function queueMessage(env, telegramId, chatId, tgMessageId, text) {
   const t = now();
   const user = await env.DB.prepare("SELECT * FROM users WHERE telegram_id = ?")
     .bind(telegramId).first();
-  if (!user || user.status !== "connected") return { ok: false, reason: "not_connected" };
+  if (!user) return { ok: false, reason: "not_connected" };
+  if (user.status === "paired_unconfirmed") return { ok: false, reason: "unconfirmed" };
+  if (user.status !== "connected") return { ok: false, reason: "not_connected" };
   const dayKey = new Date(t * 1000).toISOString().slice(0, 10);
   const dayCount = user.day_key === dayKey ? user.day_count : 0;
   if (dayCount >= DAILY_CAP) return { ok: false, reason: "daily_cap" };
@@ -124,9 +160,10 @@ async function queueMessage(env, telegramId, chatId, tgMessageId, text) {
   ).bind(telegramId).first();
   if (pending.c >= MAX_PENDING) return { ok: false, reason: "queue_full" };
   const id = randomToken("msg_");
-  await env.DB.prepare(
-    "INSERT INTO messages (id, telegram_id, tg_message_id, text, status, created_at) VALUES (?, ?, ?, ?, 'queued', ?)"
+  const ins = await env.DB.prepare(
+    "INSERT OR IGNORE INTO messages (id, telegram_id, tg_message_id, text, status, created_at) VALUES (?, ?, ?, ?, 'queued', ?)"
   ).bind(id, telegramId, tgMessageId || null, String(text).slice(0, MAX_TEXT), t).run();
+  if (ins.meta && ins.meta.changes === 0) return { ok: true, id: null, deduped: true };
   await env.DB.prepare("UPDATE users SET day_key = ?, day_count = ? WHERE telegram_id = ?")
     .bind(dayKey, dayCount + 1, telegramId).run();
   return { ok: true, id };
@@ -135,7 +172,7 @@ async function queueMessage(env, telegramId, chatId, tgMessageId, text) {
 const HELP_FA =
   "سلام! 👋 این ربات پل بین تلگرام و Muse خودته.\n\n" +
   "با /connect یه کد اتصال می‌گیری، اون رو به Muse خودت می‌دی و بعدش همین‌جا عادی پیام می‌دی؛ هیچ کدی لازم نیست. Muse تو در حالت محدود کار می‌کنه: کارهای عادی رو انجام می‌ده، کار حساس رو اول در چت اصلی Muse ازت تأیید می‌گیره.\n\n" +
-  "⚠️ شفاف بگیم: پیام‌ها از سرور ما رد می‌شن و صاحب سرور از نظر فنی می‌تونه متن رو ببینه یا پیام جعلی بذاره؛ برای همین حالت محدود و تأیید کار حساس در چت اصلی هست. اگه تضمین قوی‌تر می‌خوای، Muse تو می‌تونه حالت سخت‌گیرانه کد یک‌بارمصرف رو روشن کنه (اختیاری).\n\n" +
+  "⚠️ شفاف بگیم: پیام‌ها از سرور ما رد می‌شن و صاحب سرور از نظر فنی می‌تونه متن رو ببینه یا پیام جعلی بذاره. «حالت محدود» دستور متنی به Muse توئه و اجبار فنی نداره؛ تأیید کار حساس در چت اصلی برای همینه. حالت سخت‌گیرانه اختیاری کد یک‌بارمصرف هم به سالم‌بودن bridge.py بستگی داره؛ نصب از ریپوی عمومی با بررسی هش انجام می‌شه.\n\n" +
   "🔒 ما هیچ‌وقت وارد اکانت Muse تو نمی‌شیم و رمزت رو نمی‌گیریم؛ Muse خودت به سرور ما وصل می‌شه.\n" +
   "دستورها: /connect اتصال • /status وضعیت • /disconnect قطع اتصال";
 
@@ -167,7 +204,9 @@ async function handleTelegramUpdate(env, update) {
   if (text === "/status") {
     const user = await env.DB.prepare("SELECT * FROM users WHERE telegram_id = ?")
       .bind(telegramId).first();
-    if (!user || user.status !== "connected") {
+    if (user && user.status === "paired_unconfirmed") {
+      await tgSend(env, chatId, "⏳ جفت‌سازی انجام شده ولی هنوز در چت اصلی Muse خودت تأییدش نکردی؛ تا تأیید نکنی هیچ پیامی پردازش نمی‌شه.");
+    } else if (!user || user.status !== "connected") {
       await tgSend(env, chatId, "هنوز وصل نیستی. با /connect شروع کن.");
     } else {
       const pending = await env.DB.prepare(
@@ -182,8 +221,9 @@ async function handleTelegramUpdate(env, update) {
     return;
   }
   if (text === "/disconnect") {
+    await purgeUserQueue(env, telegramId, chatId);
     await env.DB.prepare(
-      "UPDATE users SET status = 'revoked', api_key_hash = NULL, pairing_hash = NULL WHERE telegram_id = ?"
+      "UPDATE users SET status = 'revoked', api_key_hash = NULL, peek_key_hash = NULL, pairing_hash = NULL WHERE telegram_id = ?"
     ).bind(telegramId).run();
     await tgSend(env, chatId, "اتصال قطع شد. هر وقت خواستی با /connect دوباره وصل شو.");
     return;
@@ -195,6 +235,8 @@ async function handleTelegramUpdate(env, update) {
   const res = await queueMessage(env, telegramId, chatId, msg.message_id, text);
   if (res.ok) {
     await tgSend(env, chatId, "📩 رسید به Muse‌ت؛ جوابش همین‌جا میاد.");
+  } else if (res.reason === "unconfirmed") {
+    await tgSend(env, chatId, "⏳ هنوز اتصال رو در چت اصلی Muse خودت تأیید نکردی؛ پیامت صف نشد. اول اونجا تأیید کن، بعد دوباره بفرست.");
   } else if (res.reason === "not_connected") {
     await tgSend(env, chatId, "هنوز به Muse خودت وصل نیستی.\n\n" + HELP_FA);
   } else if (res.reason === "queue_full") {
@@ -222,17 +264,22 @@ export default {
       }
 
       if (path === "/tg/webhook" && req.method === "POST") {
-        if (env.WEBHOOK_SECRET &&
-            !timingSafeEqual(req.headers.get("x-telegram-bot-api-secret-token") || "", env.WEBHOOK_SECRET)) {
+        // Fail closed without WEBHOOK_SECRET.
+        if (!env.WEBHOOK_SECRET) return json({ ok: false, error: "webhook_secret_unset" }, 503);
+        if (!timingSafeEqual(req.headers.get("x-telegram-bot-api-secret-token") || "", env.WEBHOOK_SECRET)) {
           return json({ ok: false }, 403);
         }
         const update = await req.json().catch(() => null);
         if (!update || typeof update.update_id !== "number") return json({ ok: true });
         const seen = await env.DB.prepare(
+          "SELECT update_id FROM seen_updates WHERE update_id = ?"
+        ).bind(update.update_id).first();
+        if (seen) return json({ ok: true, deduped: true });
+        // Mark seen only AFTER success; failure -> Telegram retries.
+        await handleTelegramUpdate(env, update);
+        await env.DB.prepare(
           "INSERT OR IGNORE INTO seen_updates (update_id, at) VALUES (?, ?)"
         ).bind(update.update_id, now()).run();
-        if (seen.meta && seen.meta.changes === 0) return json({ ok: true, deduped: true });
-        await handleTelegramUpdate(env, update);
         return json({ ok: true });
       }
 
@@ -246,14 +293,55 @@ export default {
         ).bind(hash, now()).first();
         if (!user) return json({ ok: false, error: "code_invalid_or_expired" }, 401);
         const apiKey = randomToken("mbk_");
+        const peekKey = randomToken("mbp_");
         const keyHash = await sha256Hex("key:" + apiKey);
+        const peekHash = await sha256Hex("peek:" + peekKey);
+        // Anti-hijack: pairing activates NOTHING until owner confirms
+        // the Telegram identity in main Muse chat via /api/confirm.
         await env.DB.prepare(
-          `UPDATE users SET status = 'connected', api_key_hash = ?, pairing_hash = NULL,
-             pairing_exp = NULL, connected_at = ? WHERE telegram_id = ?`
-        ).bind(keyHash, now(), user.telegram_id).run();
+          `UPDATE users SET status = 'paired_unconfirmed', api_key_hash = ?, peek_key_hash = ?,
+             pairing_hash = NULL, pairing_exp = NULL, connected_at = ?, confirmed_at = NULL
+           WHERE telegram_id = ?`
+        ).bind(keyHash, peekHash, now(), user.telegram_id).run();
+        await purgeUserQueue(env, user.telegram_id, null);
         await tgSend(env, user.chat_id,
-          "✅ Muse تو وصل شد! از این به بعد هر پیامی اینجا بفرستی می‌رسه به Muse خودت.");
-        return json({ ok: true, api_key: apiKey, telegram_id: user.telegram_id });
+          "⏳ Muse جفت شد ولی هنوز فعال نیست. در چت اصلی Muse خودت یوزرنیم تلگرامت رو بررسی و تأیید کن تا فعال بشه.");
+        return json({ ok: true, api_key: apiKey, peek_key: peekKey,
+          telegram_id: user.telegram_id, username: user.username || null,
+          status: "paired_unconfirmed", confirmation_required: true });
+      }
+
+      if (path === "/api/confirm" && req.method === "POST") {
+        const user = await authUser(env, req, { allowUnconfirmed: true });
+        if (!user) return json({ ok: false, error: "unauthorized" }, 401);
+        if (user.status === "connected") return json({ ok: true, already_confirmed: true });
+        await env.DB.prepare(
+          "UPDATE users SET status = 'connected', confirmed_at = ? WHERE telegram_id = ? AND status = 'paired_unconfirmed'"
+        ).bind(now(), user.telegram_id).run();
+        await tgSend(env, user.chat_id,
+          "✅ اتصال تأیید و فعال شد! از این به بعد هر پیامی اینجا بفرستی می‌رسه به Muse خودت.");
+        return json({ ok: true, status: "connected" });
+      }
+
+      if (path === "/api/peek" && req.method === "GET") {
+        const user = await authPeek(env, req);
+        if (!user) return json({ ok: false, error: "unauthorized" }, 401);
+        const row = await env.DB.prepare(
+          `SELECT COUNT(*) AS c FROM messages WHERE telegram_id = ? AND
+             (status = 'queued' OR (status = 'claimed' AND COALESCE(lease_until, claimed_at + ?) < ?))`
+        ).bind(user.telegram_id, CLAIM_LEASE_S, now()).first();
+        return json({ ok: true, pending: row.c });
+      }
+
+      if (path === "/api/heartbeat" && req.method === "POST") {
+        const user = await authUser(env, req);
+        if (!user) return json({ ok: false, error: "unauthorized" }, 401);
+        const body = await req.json().catch(() => ({}));
+        const upd = await env.DB.prepare(
+          "UPDATE messages SET lease_until = ? WHERE id = ? AND telegram_id = ? AND status = 'claimed' AND claim_token = ?"
+        ).bind(now() + CLAIM_LEASE_S, body.id, user.telegram_id, body.claim_token).run();
+        if (!upd.meta || upd.meta.changes !== 1) return json({ ok: false, error: "claim_mismatch_or_done" }, 409);
+        return json({ ok: true, lease_s: CLAIM_LEASE_S });
       }
 
       if (path === "/api/poll" && req.method === "GET") {
@@ -261,9 +349,10 @@ export default {
         if (!user) return json({ ok: false, error: "unauthorized" }, 401);
         const t = now();
         // Requeue stale claims, expire old queued messages.
+        await cleanup(env);
         await env.DB.prepare(
-          "UPDATE messages SET status = 'queued', claim_token = NULL WHERE telegram_id = ? AND status = 'claimed' AND claimed_at < ?"
-        ).bind(user.telegram_id, t - CLAIM_LEASE_S).run();
+          "UPDATE messages SET status = 'queued', claim_token = NULL, lease_until = NULL WHERE telegram_id = ? AND status = 'claimed' AND COALESCE(lease_until, claimed_at + ?) < ?"
+        ).bind(user.telegram_id, CLAIM_LEASE_S, t).run();
         await env.DB.prepare(
           "UPDATE messages SET status = 'expired' WHERE telegram_id = ? AND status = 'queued' AND created_at < ?"
         ).bind(user.telegram_id, t - QUEUE_TTL_S).run();
@@ -278,8 +367,8 @@ export default {
         for (const row of rows.results || []) {
           const token = randomToken("clm_");
           const upd = await env.DB.prepare(
-            "UPDATE messages SET status = 'claimed', claim_token = ?, claim_session = ?, claimed_at = ? WHERE id = ? AND status = 'queued'"
-          ).bind(token, session, t, row.id).run();
+            "UPDATE messages SET status = 'claimed', claim_token = ?, claim_session = ?, claimed_at = ?, lease_until = ? WHERE id = ? AND status = 'queued'"
+          ).bind(token, session, t, t + CLAIM_LEASE_S, row.id).run();
           if (upd.meta && upd.meta.changes === 1) {
             claimed.push({ id: row.id, text: row.text, claim_token: token, created_at: row.created_at });
           }
@@ -305,10 +394,14 @@ export default {
         const text = String(body.text || "").slice(0, MAX_TEXT);
         if (!body.id || !body.claim_token || !text) return json({ ok: false, error: "bad_request" }, 400);
         const upd = await env.DB.prepare(
-          `UPDATE messages SET status = 'done', reply_text = ?, replied_at = ?
+          `UPDATE messages SET status = 'done', text = '', reply_text = NULL, replied_at = ?
            WHERE id = ? AND telegram_id = ? AND status = 'claimed' AND claim_token = ?`
-        ).bind(text, now(), body.id, user.telegram_id, body.claim_token).run();
+        ).bind(now(), body.id, user.telegram_id, body.claim_token).run();
         if (!upd.meta || upd.meta.changes !== 1) {
+          const prev = await env.DB.prepare(
+            "SELECT status FROM messages WHERE id = ? AND telegram_id = ? AND claim_token = ?"
+          ).bind(body.id, user.telegram_id, body.claim_token).first();
+          if (prev && prev.status === "done") return json({ ok: true, already_replied: true });
           return json({ ok: false, error: "claim_mismatch_or_done" }, 409);
         }
         const sent = await tgSend(env, user.chat_id, text);
@@ -320,18 +413,25 @@ export default {
         if (!user) return json({ ok: false, error: "unauthorized" }, 401);
         const body = await req.json().catch(() => ({}));
         const upd = await env.DB.prepare(
-          `UPDATE messages SET status = 'done', replied_at = ?
+          `UPDATE messages SET status = 'done', text = '', reply_text = NULL, replied_at = ?
            WHERE id = ? AND telegram_id = ? AND status = 'claimed' AND claim_token = ?`
         ).bind(now(), body.id, user.telegram_id, body.claim_token).run();
-        if (!upd.meta || upd.meta.changes !== 1) return json({ ok: false, error: "claim_mismatch_or_done" }, 409);
+        if (!upd.meta || upd.meta.changes !== 1) {
+          const prev = await env.DB.prepare(
+            "SELECT status FROM messages WHERE id = ? AND telegram_id = ? AND claim_token = ?"
+          ).bind(body.id, user.telegram_id, body.claim_token).first();
+          if (prev && prev.status === "done") return json({ ok: true, already_done: true });
+          return json({ ok: false, error: "claim_mismatch_or_done" }, 409);
+        }
         return json({ ok: true });
       }
 
       if (path === "/api/disconnect" && req.method === "POST") {
-        const user = await authUser(env, req);
+        const user = await authUser(env, req, { allowUnconfirmed: true });
         if (!user) return json({ ok: false, error: "unauthorized" }, 401);
+        await purgeUserQueue(env, user.telegram_id, user.chat_id);
         await env.DB.prepare(
-          "UPDATE users SET status = 'revoked', api_key_hash = NULL WHERE telegram_id = ?"
+          "UPDATE users SET status = 'revoked', api_key_hash = NULL, peek_key_hash = NULL WHERE telegram_id = ?"
         ).bind(user.telegram_id).run();
         return json({ ok: true });
       }
@@ -361,8 +461,8 @@ export default {
             "UPDATE outbound SET status='queued', claim_token=NULL WHERE status='claimed' AND claimed_at < ?"
           ).bind(t - 300).run();
           const rows = await env.DB.prepare(
-            "SELECT id, chat_id, text FROM outbound WHERE status='queued' ORDER BY created_at ASC LIMIT 20"
-          ).all();
+            "SELECT id, chat_id, text FROM outbound WHERE status='queued' AND COALESCE(next_attempt_at, 0) <= ? ORDER BY created_at ASC LIMIT 20"
+          ).bind(t).all();
           const claimed = [];
           for (const row of rows.results || []) {
             const token = randomToken("oclm_");
@@ -377,10 +477,10 @@ export default {
           const okSend = body.ok === true;
           const upd = await env.DB.prepare(
             okSend
-              ? "UPDATE outbound SET status='sent', sent_at=? WHERE id=? AND status='claimed' AND claim_token=?"
-              : "UPDATE outbound SET status=CASE WHEN attempts>=5 THEN 'failed' ELSE 'queued' END, claim_token=NULL, last_error=? WHERE id=? AND status='claimed' AND claim_token=?"
+              ? "UPDATE outbound SET status='sent', text='', sent_at=? WHERE id=? AND status='claimed' AND claim_token=?"
+              : "UPDATE outbound SET status=CASE WHEN attempts>=8 THEN 'failed' ELSE 'queued' END, claim_token=NULL, last_error=?, next_attempt_at=? + attempts*60 WHERE id=? AND status='claimed' AND claim_token=?"
           ).bind(...(okSend ? [now(), body.id, body.claim_token]
-                            : [String(body.error || "send_failed").slice(0, 200), body.id, body.claim_token])).run();
+                            : [String(body.error || "send_failed").slice(0, 200), now(), body.id, body.claim_token])).run();
           if (!upd.meta || upd.meta.changes !== 1) return json({ ok: false, error: "claim_mismatch" }, 409);
           return json({ ok: true });
         }
@@ -395,5 +495,8 @@ export default {
     } catch (e) {
       return json({ ok: false, error: "internal", detail: String(e).slice(0, 200) }, 500);
     }
+  },
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(cleanup(env));
   },
 };

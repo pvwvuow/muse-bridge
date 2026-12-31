@@ -10,7 +10,10 @@
 ## Credential
 - Pairing: owner sends /connect in the Telegram bot, gets a short code
   (15 min), gives it to this Muse. `bridge.py pair <CODE>` exchanges
-  it for an API key issued by the bridge server.
+  it for an API key + count-only peek key, but activates NOTHING:
+  Muse shows the bound Telegram username/id and runs
+  `bridge.py confirm` only after the owner's explicit yes (anti-hijack:
+  an attacker could otherwise feed their own code to a victim).
 - The API key is stored only in `~/.config/muse-bridge/key` (mode 600).
   Never print it in chat, commit it, or send it anywhere except as the
   `Authorization: Bearer` header to the bridge server itself.
@@ -22,17 +25,21 @@
 - Default: NO codes. Pairing binds the Telegram account; plain messages
   are owner instructions in restricted mode (sensitive/state-changing/
   external/spend/delete/secret actions confirm in main Muse chat;
-  Allow only in app). Honest limit: operator can read/inject queue
-  messages and deny service; restricted mode is the mitigation.
+  Allow only in app). Honest limit: restricted mode is a text
+  instruction, not a technical guarantee; operator can read/inject
+  queue messages and deny service.
 - Optional strict OTP (`bridge.py strict on`, off by default): 100
   locally generated one-time codes, hashes only local (mode 600),
   server never sees list, code per message, forgery prevented.
   `bridge.py refill` new batch; 5 wrong codes lock 10 minutes.
 
 ## API (base https://muse-bridge.stagmusic4.workers.dev)
-- `POST /api/pair {code}` → `{api_key, telegram_id}` (once)
+- `POST /api/pair {code}` → `{api_key, peek_key, telegram_id, username, confirmation_required}` (once)
+- `POST /api/confirm` (Bearer) → activates after owner identity confirmation
+- `GET /api/peek` (peek token) → `{pending}` count only, for the hook
+- `POST /api/heartbeat {id, claim_token}` → extends 30-min claim lease
 - `GET /api/poll` (Bearer) → claims up to 5 queued messages
-  `{id, text, claim_token, created_at}`; 10-min lease, stale claims requeue
+  `{id, text, claim_token, created_at}`; 30-min lease, stale claims requeue
 - `POST /api/reply {id, claim_token, text}` (Bearer) → delivered to Telegram
 - `POST /api/ack {id, claim_token}` (Bearer) → done, no reply
 - `POST /api/disconnect` (Bearer)
@@ -40,5 +47,6 @@
 
 ## Client
 `~/workspace/muse-bridge/bridge.py` wraps the API; see the
-muse-bridge-telegram skill for the polling cron and reply rules.
+muse-bridge-telegram skill for the hook and reply rules. Install
+bridge.py from the public repo with SHA-256 pinning (INSTALL.md).
 Allow approvals always stay in the Muse app, never in Telegram.

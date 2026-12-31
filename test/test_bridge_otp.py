@@ -17,11 +17,12 @@ def check(name, cond):
     if not cond:
         fails.append(name)
 
-# Not initialized -> fail closed, text withheld
-ok, reason, _ = bridge.verify_message("ABCD-EFGH do something")
-check("uninitialized rejects", not ok and reason == "otp_not_initialized")
+# Default no-code mode: plain accepted (pairing binds account)
+r = bridge.verify_message_ex("hello, no code")
+check("default plain accepted", r["ok"] and r["via"] == "paired")
 
 codes = bridge.generate_batch()
+st = bridge._load_otp(); st["strict"] = True; bridge._save_otp(st)
 check("batch size 100 unique", len(codes) == 100 and len(set(codes)) == 100)
 check("otp file mode 600", oct(os.stat(bridge.OTP_FILE).st_mode)[-3:] == "600")
 raw = open(bridge.OTP_FILE).read()

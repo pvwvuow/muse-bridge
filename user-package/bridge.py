@@ -6,7 +6,10 @@ in ~/.config/muse-bridge/key (mode 600, never printed), then polls the
 bridge queue and posts replies back. Stdlib only.
 
 Usage:
-  bridge.py pair <CODE>          # pairing (no codes in default mode)
+  bridge.py pair <CODE>          # pairing; then owner confirms identity
+  bridge.py confirm              # ONLY after owner confirms Telegram identity
+  bridge.py peek                 # pending count only (hook script)
+  bridge.py heartbeat <ID> <CLAIM>  # extend lease on long tasks
   bridge.py poll                 # queued messages (strict OTP checked locally if enabled)
   bridge.py reply <ID> <CLAIM> <TEXT...>
   bridge.py ack <ID> <CLAIM>     # done, no reply
@@ -39,6 +42,7 @@ import urllib.request
 BASE = os.environ.get("MUSE_BRIDGE_URL", "https://muse-bridge.stagmusic4.workers.dev")
 CONFIG_DIR = os.environ.get("MUSE_BRIDGE_CONFIG_DIR") or os.path.expanduser("~/.config/muse-bridge")
 KEY_FILE = os.path.join(CONFIG_DIR, "key")
+PEEK_FILE = os.path.join(CONFIG_DIR, "peek_key")
 OTP_FILE = os.path.join(CONFIG_DIR, "otp.json")
 OTP_BATCH = 100
 OTP_LOW = 10
@@ -187,14 +191,46 @@ def cmd_pair(code):
     if status != 200 or not data.get("ok"):
         sys.exit(f"pairing failed ({status}): {data.get('error')} — code may be expired; send /connect in the bot for a new one")
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(data["api_key"])
-    print(f"paired ok, telegram_id={data['telegram_id']}, key stored at {KEY_FILE} (not shown)")
+    for path, val in ((KEY_FILE, data["api_key"]), (PEEK_FILE, data.get("peek_key", ""))):
+        if not val: continue
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(val)
+    uname = ("@" + data["username"]) if data.get("username") else "(no username)"
+    print(f"paired but NOT active. Telegram identity bound to this code: {uname} id={data['telegram_id']}")
+    print("ANTI-HIJACK: show this identity to the owner in the main chat and ask")
+    print("explicitly: is this YOUR Telegram account? Only if the owner says yes,")
+    print("run: bridge.py confirm   — until then nothing is queued or processed.")
+    print("If it is NOT the owner's account, run bridge.py disconnect and stop.")
     if not _load_otp():
         _save_otp({"hashes": [], "used": [], "fails": 0, "locked_until": 0,
                    "session_until": 0, "strict": False, "created_at": int(time.time())})
-    print("Default mode: no codes — just message the bot. Restricted mode: sensitive actions confirm in main Muse chat. Optional: bridge.py strict on")
+    print("After confirmation: default mode, no codes — just message the bot. Restricted mode is a text instruction, not a technical guarantee; sensitive actions confirm in main Muse chat. Optional: bridge.py strict on")
+
+
+def cmd_confirm():
+    status, data = req("POST", "/api/confirm", {}, key=load_key())
+    print(json.dumps(data, ensure_ascii=False))
+    if status == 200:
+        print("bridge ACTIVE. Set up the hook (see INSTALL.md) so Muse wakes only when a message waits.")
+    sys.exit(0 if status == 200 else 1)
+
+
+def cmd_peek():
+    try:
+        key = open(PEEK_FILE).read().strip()
+    except FileNotFoundError:
+        key = load_key()
+    status, data = req("GET", "/api/peek", key=key, retry=False)
+    if status != 200:
+        sys.exit(f"peek failed ({status}): {data.get('error')}")
+    print(data["pending"])
+
+
+def cmd_heartbeat(mid, claim):
+    status, data = req("POST", "/api/heartbeat", {"id": mid, "claim_token": claim}, key=load_key())
+    print(json.dumps(data, ensure_ascii=False))
+    sys.exit(0 if status == 200 else 1)
 
 
 def cmd_poll():
@@ -273,7 +309,7 @@ def cmd_refill():
     print("Previous batch invalidated.")
 
 def cmd_disconnect():
-    for f in (KEY_FILE, OTP_FILE):
+    for f in (KEY_FILE, PEEK_FILE, OTP_FILE):
         try:
             os.remove(f)
         except FileNotFoundError:
@@ -288,6 +324,12 @@ if __name__ == "__main__":
     cmd, rest = args[0], args[1:]
     if cmd == "pair":
         cmd_pair(rest[0])
+    elif cmd == "confirm":
+        cmd_confirm()
+    elif cmd == "peek":
+        cmd_peek()
+    elif cmd == "heartbeat":
+        cmd_heartbeat(rest[0], rest[1])
     elif cmd == "poll":
         cmd_poll()
     elif cmd == "reply":

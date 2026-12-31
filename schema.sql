@@ -6,10 +6,12 @@ CREATE TABLE IF NOT EXISTS users (
   telegram_id   INTEGER PRIMARY KEY,
   chat_id       INTEGER NOT NULL,
   username      TEXT,
-  status        TEXT NOT NULL DEFAULT 'pending',  -- pending|connected|revoked
+  status        TEXT NOT NULL DEFAULT 'pending',  -- pending|paired_unconfirmed|connected|revoked
   pairing_hash  TEXT,
   pairing_exp   INTEGER,                          -- unix seconds
   api_key_hash  TEXT,
+  peek_key_hash TEXT,                            -- count-only hook token, hashed
+  confirmed_at  INTEGER,                         -- owner confirmed pairing in main chat
   created_at    INTEGER NOT NULL,
   connected_at  INTEGER,
   last_poll_at  INTEGER,
@@ -25,11 +27,13 @@ CREATE TABLE IF NOT EXISTS messages (
   claim_token   TEXT,
   claim_session TEXT,
   claimed_at    INTEGER,
+  lease_until   INTEGER,                         -- heartbeat-extendable claim lease
   created_at    INTEGER NOT NULL,
   reply_text    TEXT,
   replied_at    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user_status ON messages(telegram_id, status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_tg_dedupe ON messages(telegram_id, tg_message_id) WHERE tg_message_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS seen_updates (
   update_id INTEGER PRIMARY KEY,
   at        INTEGER NOT NULL
@@ -46,7 +50,10 @@ CREATE TABLE IF NOT EXISTS outbound (
   claimed_at  INTEGER,
   attempts    INTEGER NOT NULL DEFAULT 0,
   last_error  TEXT,
+  next_attempt_at INTEGER,                       -- retry backoff
   created_at  INTEGER NOT NULL,
   sent_at     INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_status ON outbound(status, created_at);
+
+-- Retention: delivered message/reply text scrubbed on done; rows deleted after 7 days (cleanup() + daily cron).

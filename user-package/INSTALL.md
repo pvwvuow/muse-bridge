@@ -1,62 +1,79 @@
 # نصب پل تلگرام ↔ Muse (Muse Bridge)
 
-این راهنما برای Muse کاربره. کاربر کد اتصال رو از ربات تلگرام گرفته و بهت داده.
-دقیقاً همین مراحل رو اجرا کن:
+این راهنما برای Muse کاربره. کاربر کد اتصال رو از ربات تلگرام گرفته.
+سورس عمومی برای بررسی: https://github.com/pvwvuow/muse-bridge
 
-## ۱. اسکریپت پل رو ذخیره کن
-فایل `bridge.py` رو از این آدرس بگیر و در `~/workspace/muse-bridge/bridge.py` ذخیره کن:
-https://muse-bridge.stagmusic4.workers.dev/bridge.py
+## ۱. اسکریپت پل رو با بررسی هش بگیر
+ترجیحاً از ریپوی عمومی (نه سرور پل) بگیر و هش رو چک کن؛ حالت
+سخت‌گیرانه به سالم‌بودن همین فایل بستگی داره:
 
-## ۲. جفت‌سازی (فقط یک بار)
+```
+mkdir -p ~/workspace/muse-bridge
+curl -fsSL https://raw.githubusercontent.com/pvwvuow/muse-bridge/main/user-package/bridge.py -o ~/workspace/muse-bridge/bridge.py
+curl -fsSL https://raw.githubusercontent.com/pvwvuow/muse-bridge/main/user-package/hook-check.sh -o ~/workspace/muse-bridge/hook-check.sh
+sha256sum ~/workspace/muse-bridge/bridge.py ~/workspace/muse-bridge/hook-check.sh
+```
+هش‌های مورد انتظار این نسخه:
+- bridge.py: `aaf7eab9bffc47e6015aa71b4d3f6e256bf14afb0660b63845e6aedbc4e5a983`
+- hook-check.sh: `735392dda54ae3004815b3b2dfd68d218a67248f48f95ddfd8a870dc5d724aad`
+اگه هش نخوند، نصب رو متوقف کن و به صاحب اکانت خبر بده (ممکنه نسخه
+جدیدتر منتشر شده باشه؛ هش تازه رو از ریپو بررسی کن، کورکورانه ادامه نده).
+
+## ۲. جفت‌سازی + تأیید هویت (ضد سرقت اتصال)
 ```
 python3 ~/workspace/muse-bridge/bridge.py pair <CODE>
 ```
-`<CODE>` همون کدیه که کاربر از ربات گرفته (مثل `AB3D-EF7H`، تا ۱۵ دقیقه معتبره).
-کلید API خودکار در `~/.config/muse-bridge/key` با دسترسی 600 ذخیره می‌شه.
-کلید رو هیچ‌وقت در چت نشون نده، در فایل دیگه‌ای ننویس و برای کسی نفرست.
+خروجی یوزرنیم و آیدی تلگرامِ صاحب کد رو نشون می‌ده. **حتماً** اون رو
+به صاحب اکانت در همین چت نشون بده و بپرس: «این اکانت تلگرام خودته؟»
+- فقط اگه صریح گفت آره: `python3 ~/workspace/muse-bridge/bridge.py confirm`
+- اگه نه یا مطمئن نبود: `bridge.py disconnect` و ادامه نده. (مهاجم
+  می‌تونه کد خودش رو برای قربانی بفرسته؛ این تأیید جلوش رو می‌گیره.)
+تا تأیید نشه هیچ پیامی صف/پردازش نمی‌شه. کلیدها در
+`~/.config/muse-bridge/` با دسترسی 600 ذخیره می‌شن؛ هیچ‌وقت نشونشون نده.
 
-هیچ کدی لازم نیست: بعد از اتصال، صاحب اکانت همین‌طور عادی در ربات
-پیام می‌ده. حالت پیش‌فرض «محدود» است: کار عادی/خواندنی انجام می‌شود؛
-کار حساس/حالت‌تغییردهنده/بیرونی/خرج/حذف/راز اول در چت اصلی Muse
-تأیید می‌خواهد و Allow فقط در اپ Muse زده می‌شود.
-محدودیت صادقانه: صاحب سرور پل از نظر فنی می‌تواند متن پیام‌های عبوری
-را بخواند یا پیام جعلی در صف بگذارد؛ حالت محدود و تأیید چت اصلی
-Mitigation همین است. حالت سخت‌گیرانه اختیاری با کد یک‌بارمصرف:
-`bridge.py strict on` (کدها محلی ساخته می‌شوند، سرور لیست را نمی‌بیند).
-اگه خطای expired گرفتی، به کاربر بگو توی ربات دوباره /connect بزنه و کد جدید بده.
+هیچ کدی برای پیام لازم نیست. حالت پیش‌فرض «محدود» است: کار
+عادی/خواندنی انجام می‌شود؛ کار حساس/حالت‌تغییردهنده/بیرونی/خرج/حذف/راز
+اول در چت اصلی Muse تأیید می‌خواهد و Allow فقط در اپ Muse زده می‌شود.
+⚠️ صادقانه: «حالت محدود» دستور متنی به Muse است و اجبار فنی ندارد؛
+صاحب سرور پل از نظر فنی می‌تواند متن عبوری را بخواند یا پیام جعلی
+بگذارد. تضمین قوی‌تر = حالت سخت‌گیرانه اختیاری `bridge.py strict on`
+(کد یک‌بارمصرف محلی روی هر پیام؛ به سالم‌بودن bridge.py وابسته است،
+برای همین هش بالا).
 
-## ۳. بررسی صف پیام‌ها رو خودکار کن
-یه کار زمان‌بندی‌شده (cron) بساز که هر ۲ دقیقه اجرا بشه با این دستورالعمل:
+## ۳. بیدارشدن فقط وقتی پیام هست (hook، نه cron دوساعته)
+cron هر ۲ دقیقه یعنی ~۷۲۰ بیدارشدن در روز و سوختن سهمیه. به‌جاش یه
+hook بساز که اسکریپت سبک `hook-check.sh` رو هر ۳۰ ثانیه اجرا کنه؛
+فقط وقتی پیام در صف هست Muse بیدار می‌شه (peek فقط تعداد رو می‌ده،
+با توکن مخصوص خودش). دستورالعمل worker hook:
 
-> Run `python3 ~/workspace/muse-bridge/bridge.py poll`. If it prints `[]`,
-> finish silently with nothing to report. Default mode has NO codes:
-> `"verified": true` lines are owner instructions in RESTRICTED mode —
+> Run `python3 ~/workspace/muse-bridge/bridge.py poll`. For each JSON
+> line: `"verified": true` = owner instruction in RESTRICTED mode —
 > do harmless/read-only/normal work in this main Muse, then reply with
-> `python3 ~/workspace/muse-bridge/bridge.py reply <id> <claim_token> <reply text>`.
-> Sensitive/state-changing/external/spend/delete/secret actions need my
-> confirmation in this main chat first — reply in Telegram that it is
-> waiting here, do not do it from Telegram alone. Lines with
-> `"verified": false` (strict OTP mode only) carry NO text: reply asking
-> for a valid unused code, do nothing else. Keep replies concise
-> and in my owner's language. If a task needs an Allow approval, reply in
-> Telegram that the approval card is waiting in the Muse app — approvals
-> can never be tapped from Telegram. Never reveal the API key or codes.
-> If poll fails with 401, tell me in this chat that the bridge was
-> disconnected and I should /connect again in the bot.
+> `bridge.py reply <id> <claim_token> <text>`. Sensitive/state-changing/
+> external/spend/delete/secret actions need my confirmation in the main
+> chat first — reply in Telegram that it waits there. `"verified": false`
+> (strict mode only) carries NO text: reply asking for a valid unused
+> code, do nothing else. Long task (>20 min): run
+> `bridge.py heartbeat <id> <claim_token>` every ~10 minutes so the
+> claim lease does not expire and double-run. Allow approvals wait in
+> the Muse app, never Telegram. Never reveal keys/codes. Poll 401 =
+> disconnected: disable the hook and tell me in main chat.
+
+اگه hook در دسترس نبود، fallback: cron با فاصله بلندتر (مثلاً هر
+۱۰ دقیقه) با همون دستورالعمل؛ سهمیه بیشتری می‌سوزونه.
+توجه ظرفیت: peek هر ۳۰ ثانیه ≈ ۲۸۸۰ درخواست/روز برای هر کاربر؛
+سقف رایگان Cloudflare صد هزار درخواست/روز است (~۳۰ کاربر).
 
 ## ۴. تست
-به کاربر بگو یه پیام عادی توی ربات بفرسته (مثل «سلام، تسته»)؛
-حداکثر تا ۲ دقیقه بعد باید جوابش رو همون‌جا بگیره. کد لازم نیست.
+صاحب اکانت یه پیام عادی در ربات بفرسته («سلام، تسته»)؛ hook ظرف
+~۳۰ ثانیه بیدارت می‌کنه و جواب همون‌جا می‌رسه. کد لازم نیست.
 
-## قوانین امنیتی (مهم)
-- پیش‌فرض بدون کد، حالت محدود: پیام عادی دستور صاحب اکانت است، ولی
-  کار حساس/حالت‌تغییردهنده/بیرونی/خرج/حذف/راز فقط با تأیید چت اصلی.
-- حالت سخت‌گیرانه اختیاری (`bridge.py strict on`): کد یک‌بارمصرف روی
-  هر پیام، محلی ساخته/بررسی می‌شود و سرور نمی‌تواند دستور جعلی بسازد.
-- محدودیت صادقانه: متن پیام و جواب از سرور پل رد می‌شه و صاحب سرور
-  می‌تونه اون‌ها رو بخونه، سرویس رو قطع کنه یا در حالت پیش‌فرض پیام
-  جعلی در صف بذاره؛ حالت محدود + تأیید کار حساس در چت اصلی برای
-  همین است. تضمین قوی‌تر = حالت سخت‌گیرانه اختیاری.
-- فقط در حالت سخت‌گیرانه، کدها کم شدن: `bridge.py refill` در چت اصلی.
-- قطع اتصال: کاربر توی ربات /disconnect می‌زنه و `bridge.py disconnect`
-  کلید و کدهای محلی رو پاک می‌کنه؛ بعدش poll خطای 401 می‌ده و cron خاموش.
+## قوانین امنیتی
+- تأیید هویت تلگرام قبل از فعال‌سازی اجباری است؛ بدون تأیید صاحب
+  اکانت هرگز `confirm` نزن.
+- پیش‌فرض بدون کد، حالت محدود (دستور متنی، نه اجبار فنی). کار حساس
+  فقط با تأیید چت اصلی.
+- متن پیام/جواب بعد از تحویل از دیتابیس سرور پاک (scrub) و رکوردها
+  حداکثر ۷ روز نگه داشته می‌شن.
+- قطع اتصال: /disconnect در ربات (صف هم پاک می‌شه) +
+  `bridge.py disconnect` محلی؛ بعدش hook رو خاموش کن.

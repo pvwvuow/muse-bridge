@@ -1,0 +1,25 @@
+[Unit]
+Description=Muse Bridge outbound Telegram relay sender (@Aimuse_Aibot)
+Documentation=file:///path/to/muse-bridge/README.md
+StartLimitIntervalSec=600
+StartLimitBurst=10
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/muse-bridge
+Environment=HOME=/path/to/home
+Environment=NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+ExecStart=/usr/bin/python3 /path/to/muse-bridge/scripts/outbound_sender.py --loop --interval 20
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0007
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=muse-bridge-sender
+
+[Install]
+WantedBy=default.target

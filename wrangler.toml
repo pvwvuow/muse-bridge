@@ -21,3 +21,6 @@ ALLOW_SIMULATE = "0"
 
 [observability]
 enabled = true
+
+[triggers]
+crons = ["17 3 * * *"]  # daily retention cleanup

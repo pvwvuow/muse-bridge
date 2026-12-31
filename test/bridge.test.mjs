@@ -41,6 +41,11 @@ async function pairUser(env, telegramId) {
   const paired = await (await call(env, "POST", "/api/pair", { body: { code: issued.code } })).json();
   assert.equal(paired.ok, true);
   assert.match(paired.api_key, /^mbk_/);
+  assert.equal(paired.status, "paired_unconfirmed");
+  const conf = await (await call(env, "POST", "/api/confirm", {
+    body: {}, headers: { authorization: `Bearer ${paired.api_key}` },
+  })).json();
+  assert.equal(conf.ok, true);
   return paired.api_key;
 }
 
@@ -107,11 +112,15 @@ test("queue claim/ack: claim once, reply once, no duplicates", async () => {
   assert.equal(reply.ok, true);
   assert.equal(reply.delivered, false); // relay mode: queued, not direct
   assert.equal(reply.queued_for_relay, true);
-  // double reply rejected
-  const again = await call(env, "POST", "/api/reply", {
+  // double reply is idempotent: ok, no second send
+  const again = await (await call(env, "POST", "/api/reply", {
     body: { id: m.id, claim_token: m.claim_token, text: "دوباره" }, headers: auth,
-  });
-  assert.equal(again.status, 409);
+  })).json();
+  assert.equal(again.ok, true);
+  assert.equal(again.already_replied, true);
+  // delivered text scrubbed (retention)
+  const row = env._db.prepare("SELECT text, reply_text FROM messages WHERE id=?").get(m.id);
+  assert.equal(row.text, ""); assert.equal(row.reply_text, null);
 });
 
 test("stale claim is requeued after lease", async () => {
@@ -123,7 +132,7 @@ test("stale claim is requeued after lease", async () => {
   });
   const p1 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
   assert.equal(p1.messages.length, 1);
-  env._db.prepare("UPDATE messages SET claimed_at = claimed_at - 100000").run();
+  env._db.prepare("UPDATE messages SET claimed_at = claimed_at - 100000, lease_until = lease_until - 100000").run();
   const p2 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
   assert.equal(p2.messages.length, 1);
   assert.notEqual(p2.messages[0].claim_token, p1.messages[0].claim_token);
@@ -174,9 +183,19 @@ test("telegram webhook: /connect issues code, message queues, dedupe, secret che
     // duplicate update deduped
     const dup = await (await call(env, "POST", "/tg/webhook", { body: upd(1, "/connect"), headers: wh })).json();
     assert.equal(dup.deduped, true);
-    // pair via API, then telegram message queues
+    // pair via API: unconfirmed first — message must NOT queue
     const paired = await (await call(env, "POST", "/api/pair", { body: { code } })).json();
     assert.equal(paired.ok, true);
+    assert.equal(paired.username, "tester");
+    assert.equal(paired.confirmation_required, true);
+    await call(env, "POST", "/tg/webhook", { body: upd(20, "قبل تأیید"), headers: wh });
+    assert.equal((await call(env, "GET", "/api/poll", {
+      headers: { authorization: `Bearer ${paired.api_key}` },
+    })).status, 401);
+    const conf = await (await call(env, "POST", "/api/confirm", {
+      body: {}, headers: { authorization: `Bearer ${paired.api_key}` },
+    })).json();
+    assert.equal(conf.ok, true);
     await call(env, "POST", "/tg/webhook", { body: upd(2, "یه کار برام انجام بده"), headers: wh });
     const poll = await (await call(env, "GET", "/api/poll", {
       headers: { authorization: `Bearer ${paired.api_key}` },
@@ -257,4 +276,85 @@ test("outbound relay: reply queued, sender claims and acks", async () => {
   assert.equal(ack.ok, true);
   const row = env._db.prepare("SELECT status FROM outbound WHERE id=?").get(mine.id);
   assert.equal(row.status, "sent");
+});
+
+test("anti-hijack: unconfirmed pairing queues/polls/peeks nothing", async () => {
+  const env = makeEnv({ WEBHOOK_SECRET: "whsec" });
+  const issued = await (await call(env, "POST", "/admin/issue-code", {
+    body: { telegram_id: 777, username: "victim" }, headers: { "x-admin-secret": "test-admin" },
+  })).json();
+  const paired = await (await call(env, "POST", "/api/pair", { body: { code: issued.code } })).json();
+  assert.equal(paired.username, "victim");
+  const auth = { authorization: `Bearer ${paired.api_key}` };
+  assert.equal((await call(env, "GET", "/api/poll", { headers: auth })).status, 401);
+  assert.equal((await call(env, "GET", "/api/peek", { headers: { authorization: `Bearer ${paired.peek_key}` } })).status, 401);
+  const sim = await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 777, text: "attacker task" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  assert.equal(sim.status, 409);
+  await call(env, "POST", "/api/confirm", { body: {}, headers: auth });
+  const peek0 = await (await call(env, "GET", "/api/peek", {
+    headers: { authorization: `Bearer ${paired.peek_key}` },
+  })).json();
+  assert.deepEqual(peek0, { ok: true, pending: 0 });
+  await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 777, text: "real task" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  const peek1 = await (await call(env, "GET", "/api/peek", {
+    headers: { authorization: `Bearer ${paired.peek_key}` },
+  })).json();
+  assert.equal(peek1.pending, 1);
+  // peek token cannot poll
+  assert.equal((await call(env, "GET", "/api/poll", {
+    headers: { authorization: `Bearer ${paired.peek_key}` },
+  })).status, 401);
+});
+
+test("heartbeat extends lease; no requeue while alive", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  const auth = { authorization: `Bearer ${key}` };
+  await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 111, text: "long" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  const p1 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  const m = p1.messages[0];
+  env._db.prepare("UPDATE messages SET lease_until = lease_until - 1700").run();
+  const hb = await (await call(env, "POST", "/api/heartbeat", {
+    body: { id: m.id, claim_token: m.claim_token }, headers: auth,
+  })).json();
+  assert.equal(hb.ok, true);
+  const p2 = await (await call(env, "GET", "/api/poll", { headers: auth })).json();
+  assert.equal(p2.messages.length, 0);
+});
+
+test("webhook fail-closed without secret; dedupe only after success", async () => {
+  const env = makeEnv(); // no WEBHOOK_SECRET
+  const upd = { update_id: 1, message: { message_id: 1, chat: { id: 5, type: "private" }, from: { id: 5 }, text: "/start" } };
+  assert.equal((await call(env, "POST", "/tg/webhook", { body: upd })).status, 503);
+  const env2 = makeEnv({ WEBHOOK_SECRET: "s" });
+  env2._db.exec("DROP TABLE outbound"); // force handler failure in relay send
+  const r = await call(env2, "POST", "/tg/webhook", {
+    body: upd, headers: { "x-telegram-bot-api-secret-token": "s" },
+  });
+  assert.equal(r.status, 500);
+  const seen = env2._db.prepare("SELECT COUNT(*) AS c FROM seen_updates").get();
+  assert.equal(seen.c, 0); // not marked seen -> Telegram retry works
+});
+
+test("disconnect purges queue; retention cleanup deletes old rows", async () => {
+  const env = makeEnv();
+  const key = await pairUser(env, 111);
+  const auth = { authorization: `Bearer ${key}` };
+  await call(env, "POST", "/admin/simulate-message", {
+    body: { telegram_id: 111, text: "queued" }, headers: { "x-admin-secret": "test-admin" },
+  });
+  await call(env, "POST", "/api/disconnect", { headers: auth });
+  const left = env._db.prepare("SELECT COUNT(*) AS c FROM messages WHERE telegram_id=111").get();
+  assert.equal(left.c, 0);
+  // retention: old done row deleted by cleanup on next poll
+  const key2 = await pairUser(env, 222);
+  env._db.prepare("INSERT INTO messages (id, telegram_id, text, status, created_at, replied_at) VALUES ('old',222,'','done',1,1)").run();
+  await call(env, "GET", "/api/poll", { headers: { authorization: `Bearer ${key2}` } });
+  assert.equal(env._db.prepare("SELECT COUNT(*) AS c FROM messages WHERE id='old'").get().c, 0);
 });
