@@ -18,19 +18,16 @@
   `POST /api/disconnect` with the key. After revocation polls return 401.
   `bridge.py disconnect` also deletes the local key and code hashes.
 
-## One-time codes (anti-forgery)
-- At pairing, `bridge.py` locally generates 100 one-time codes, prints
-  them once for the owner to save, and stores only SHA-256 hashes in
-  `~/.config/muse-bridge/otp.json` (mode 600). The server never
-  receives the list or hashes.
-- Each Telegram task starts with an unused code: `<CODE> <task>`.
-  Poll verifies + burns the code locally before text reaches Muse;
-  missing/wrong/reused codes are rejected with text withheld.
-- Refill: `bridge.py refill` (old batch invalid). 5 wrong codes lock
-  verification 10 minutes.
-- Trust limits: operator can read plaintext in transit / deny service;
-  cannot forge owner instructions. Sensitive actions still confirm in
-  the main Muse chat.
+## Modes
+- Default: NO codes. Pairing binds the Telegram account; plain messages
+  are owner instructions in restricted mode (sensitive/state-changing/
+  external/spend/delete/secret actions confirm in main Muse chat;
+  Allow only in app). Honest limit: operator can read/inject queue
+  messages and deny service; restricted mode is the mitigation.
+- Optional strict OTP (`bridge.py strict on`, off by default): 100
+  locally generated one-time codes, hashes only local (mode 600),
+  server never sees list, code per message, forgery prevented.
+  `bridge.py refill` new batch; 5 wrong codes lock 10 minutes.
 
 ## API (base https://muse-bridge.stagmusic4.workers.dev)
 - `POST /api/pair {code}` → `{api_key, telegram_id}` (once)

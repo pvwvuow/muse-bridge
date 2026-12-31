@@ -6,20 +6,26 @@ in ~/.config/muse-bridge/key (mode 600, never printed), then polls the
 bridge queue and posts replies back. Stdlib only.
 
 Usage:
-  bridge.py pair <CODE>          # pairing + generate 100 one-time codes
-  bridge.py poll                 # verified messages only (OTP checked locally)
+  bridge.py pair <CODE>          # pairing (no codes in default mode)
+  bridge.py poll                 # queued messages (strict OTP checked locally if enabled)
   bridge.py reply <ID> <CLAIM> <TEXT...>
   bridge.py ack <ID> <CLAIM>     # done, no reply
-  bridge.py status               # connection + remaining codes
+  bridge.py status               # local mode state (no server poll)
   bridge.py refill               # new batch of 100 codes (old batch invalid)
+  bridge.py strict on|off        # optional OTP: on = code on EVERY message
   bridge.py disconnect           # delete local key + codes
 
-One-time codes (OTP): generated LOCALLY at pairing. Only SHA-256 hashes
-are stored on this machine; the server never sees the code list. Every
-Telegram task must start with an unused code: "<CODE> <task>". Poll
-verifies and burns the code locally BEFORE the text reaches Muse;
-missing/wrong/reused codes are rejected and their text is withheld, so
-even the bridge server operator cannot forge an owner instruction.
+Default mode: NO codes. Pairing binds your Telegram account; plain
+messages are accepted as owner instructions in RESTRICTED mode
+(harmless/read-only/normal tasks; sensitive/state-changing/external/
+spend/delete/secret actions must be confirmed in the main Muse chat;
+Allow approvals only in the Muse app). Honest trust limit: the bridge
+server operator can technically read and inject queue messages —
+restricted mode + main-chat confirmation is the mitigation.
+
+Optional strict mode (`bridge.py strict on`): locally generated
+one-time codes, one per message, verified locally; server never sees
+the list and cannot forge instructions. Off by default.
 """
 import hashlib
 import json
@@ -38,7 +44,7 @@ OTP_BATCH = 100
 OTP_LOW = 10
 # Unambiguous alphabet (no 0/O/1/I/L): 8 chars ~= 39 bits per code.
 OTP_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-OTP_RE = re.compile(r"^([A-Za-z2-9]{4})-([A-Za-z2-9]{4})(?:[ \t]+|\n)([\s\S]+)$")
+OTP_RE = re.compile(r"^([A-Za-z2-9]{4})-([A-Za-z2-9]{4})(?:(?:[ \t]+|\n)([\s\S]+))?$")
 
 
 def req(method, path, body=None, key=None, retry=True, extra_headers=None):
@@ -115,49 +121,62 @@ def generate_batch():
         if c not in seen:
             seen.add(c)
             codes.append(c)
+    old = _load_otp() or {}
     _save_otp({"hashes": [_hash_code(c) for c in codes], "used": [],
-               "fails": 0, "locked_until": 0, "created_at": int(time.time())})
+               "fails": 0, "locked_until": 0, "session_until": 0,
+               "strict": bool(old.get("strict")),
+               "created_at": int(time.time())})
     return codes
 
 
 def print_batch(codes):
     print(f"\n=== {len(codes)} ONE-TIME CODES — save these in your password manager / phone notes NOW ===")
-    print("Each Telegram task must start with one unused code, e.g.:  " + codes[0] + " remind me at 9")
+    print("Strict mode: every Telegram message must start with one unused code, e.g.:  " + codes[0] + " remind me at 9")
     print("Codes are shown only once; only hashes stay on this machine. Server never sees the list.")
     for i in range(0, len(codes), 5):
         print("  ".join(codes[i:i+5]))
     print("=== end of codes ===\n")
 
 
-def verify_message(text):
-    """Local OTP check. Returns (ok, task_text_or_reason, remaining).
-    On failure the original text is NOT returned, so forged/unverified
-    instructions never reach Muse's context."""
+def verify_message_ex(text):
+    """Local OTP/session check. Returns dict; on failure original text
+    is NOT included, so forged/unverified instructions never reach Muse."""
     state = _load_otp()
-    if state is None:
-        return False, "otp_not_initialized", 0
+    clean0 = (text or "").strip()
+    if not state or not state.get("strict"):
+        # Default no-code mode: pairing bound the Telegram account.
+        return {"ok": True, "text": clean0, "remaining": 0, "via": "paired"}
     remaining = len(state["hashes"]) - len(state["used"])
     now = time.time()
+    clean = (text or "").strip()
     if now < state.get("locked_until", 0):
-        return False, "otp_locked", remaining
-    m = OTP_RE.match((text or "").strip())
+        return {"ok": False, "reason": "otp_locked", "remaining": remaining}
+    m = OTP_RE.match(clean)
     if not m:
-        return False, "otp_missing", remaining
+        return {"ok": False, "reason": "otp_missing", "remaining": remaining}
     code = (m.group(1) + "-" + m.group(2)).upper()
     h = _hash_code(code)
     if h in state["used"]:
-        return False, "otp_reused", remaining
+        return {"ok": False, "reason": "otp_reused", "remaining": remaining}
     if h not in state["hashes"]:
         state["fails"] = state.get("fails", 0) + 1
-        if state["fails"] >= 5:  # brute-force brake; server can DoS anyway
+        if state["fails"] >= 5:
             state["locked_until"] = now + 600
             state["fails"] = 0
         _save_otp(state)
-        return False, "otp_wrong", remaining
+        return {"ok": False, "reason": "otp_wrong", "remaining": remaining}
     state["used"].append(h)
     state["fails"] = 0
     _save_otp(state)
-    return True, m.group(3).strip(), remaining - 1
+    task = (m.group(3) or "").strip()
+    return {"ok": True, "text": task, "remaining": remaining - 1,
+            "via": "otp", "event": None,
+            "session_until": 0}
+
+
+def verify_message(text):
+    r = verify_message_ex(text)
+    return r["ok"], (r.get("text") if r["ok"] else r["reason"]), r["remaining"]
 
 
 
@@ -172,7 +191,10 @@ def cmd_pair(code):
     with os.fdopen(fd, "w") as f:
         f.write(data["api_key"])
     print(f"paired ok, telegram_id={data['telegram_id']}, key stored at {KEY_FILE} (not shown)")
-    print_batch(generate_batch())
+    if not _load_otp():
+        _save_otp({"hashes": [], "used": [], "fails": 0, "locked_until": 0,
+                   "session_until": 0, "strict": False, "created_at": int(time.time())})
+    print("Default mode: no codes — just message the bot. Restricted mode: sensitive actions confirm in main Muse chat. Optional: bridge.py strict on")
 
 
 def cmd_poll():
@@ -185,10 +207,12 @@ def cmd_poll():
     if status != 200:
         sys.exit(f"poll failed ({status}): {data.get('error')}")
     for m in data["messages"]:
-        ok, task_or_reason, remaining = verify_message(m.get("text", ""))
+        r = verify_message_ex(m.get("text", ""))
+        ok, remaining = r["ok"], r["remaining"]
         if ok:
             print(json.dumps({"id": m["id"], "claim_token": m["claim_token"],
-                              "verified": True, "text": task_or_reason,
+                              "verified": True, "text": r["text"], "via": r.get("via"),
+                              "event": r.get("event"), "session_until": r.get("session_until"),
                               "otp_remaining": remaining}, ensure_ascii=False))
             if remaining < OTP_LOW:
                 print(f"WARNING: only {remaining} one-time codes left — run bridge.py refill in main chat", file=sys.stderr)
@@ -196,7 +220,8 @@ def cmd_poll():
             # Text withheld on purpose: unverified content must not enter
             # Muse's context as an instruction.
             print(json.dumps({"id": m["id"], "claim_token": m["claim_token"],
-                              "verified": False, "reason": task_or_reason,
+                              "verified": False, "reason": r["reason"],
+                              "event": r.get("event"),
                               "otp_remaining": remaining}, ensure_ascii=False))
     if not data["messages"]:
         print("[]")
@@ -215,18 +240,37 @@ def cmd_ack(mid, claim):
 
 
 def cmd_status():
-    status, data = req("GET", "/api/poll", key=load_key())
-    state = _load_otp()
-    remaining = (len(state["hashes"]) - len(state["used"])) if state else 0
-    print(("connected" if status == 200 else f"not connected ({status}: {data.get('error')})")
-          + f", one-time codes remaining: {remaining}")
+    state = _load_otp() or {}
+    if state.get("strict"):
+        remaining = len(state["hashes"]) - len(state["used"])
+        print(f"strict OTP mode, codes remaining: {remaining}")
+    else:
+        print("default mode (no codes, restricted)")
+
+
+def cmd_strict(arg):
+    if arg == "on":
+        codes = generate_batch()
+        state = _load_otp(); state["strict"] = True; state["session_until"] = 0; _save_otp(state)
+        print("strict OTP mode ON — code required on every message")
+        print_batch(codes)
+    elif arg == "off":
+        state = _load_otp() or {"hashes": [], "used": [], "fails": 0, "locked_until": 0}
+        state["strict"] = False; state["session_until"] = 0; _save_otp(state)
+        print("strict mode off — default no-code restricted mode")
+    else:
+        sys.exit("usage: bridge.py strict on|off")
 
 
 def cmd_refill():
-    load_key()  # must be paired
-    print_batch(generate_batch())
+    load_key()
+    state = _load_otp() or {}
+    if not state.get("strict"):
+        print("strict mode is off (default no-code mode); run bridge.py strict on to enable codes"); return
+    codes = generate_batch()
+    st = _load_otp(); st["strict"] = True; _save_otp(st)
+    print_batch(codes)
     print("Previous batch invalidated.")
-
 
 def cmd_disconnect():
     for f in (KEY_FILE, OTP_FILE):
@@ -252,6 +296,8 @@ if __name__ == "__main__":
         cmd_ack(rest[0], rest[1])
     elif cmd == "status":
         cmd_status()
+    elif cmd == "strict":
+        cmd_strict(rest[0] if rest else "")
     elif cmd == "refill":
         cmd_refill()
     elif cmd == "disconnect":
